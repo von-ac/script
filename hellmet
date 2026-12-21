@@ -1,0 +1,635 @@
+-- ============================================================
+-- MBOT FINAL v6
+-- Silent Aim (FireServer Hook) + ESP + Hitbox + FOV Circle
+-- Target: terdekat dari laser senjata | Support PC & Mobile
+-- ============================================================
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+
+-- ===== KONFIGURASI =====
+local CONFIG = {
+    REFRESH_RATE = 0.5,
+    MAX_DISTANCE = 500,
+    GUI_HIDE_KEY_PC = Enum.KeyCode.H,
+    SILENT_TOGGLE_KEY_PC = Enum.KeyCode.X,
+    DEFAULT_HITBOX_SCALE = 1.8,
+    MIN_HITBOX_SCALE = 1.2,
+    MAX_HITBOX_SCALE = 3.5,
+    HITBOX_STEP = 0.2,
+    DEFAULT_HEAD_TRANSPARENCY = 0.5,
+    DEFAULT_ESP_TRANSPARENCY = 0.6,
+    ESP_TRANSPARENCY_MIN = 0.1,
+    ESP_TRANSPARENCY_MAX = 1.0,
+    ESP_TRANSPARENCY_STEP = 0.05,
+    DEFAULT_FOV = 120,
+    MIN_FOV = 20,
+    MAX_FOV = 360,
+    FOV_STEP = 5,
+}
+
+local COLORS = {
+    civilian = Color3.fromRGB(0, 255, 0),
+    hostile  = Color3.fromRGB(255, 0, 0),
+    pmc      = Color3.fromRGB(255, 0, 0),
+    unknown  = Color3.fromRGB(255, 255, 255),
+}
+
+local TARGET_NAMES = {
+    civilian = true,
+    hostile = true,
+    pmc = true,
+}
+
+-- ===== STATE =====
+local silentAimEnabled = true
+local hitboxEnabled = false
+local espEnabled = true
+local hitboxOnlyWhenAiming = false -- hitbox selalu aktif kalau toggle ON
+local fovCircleEnabled = true
+local hitboxScale = CONFIG.DEFAULT_HITBOX_SCALE
+local headTransparency = CONFIG.DEFAULT_HEAD_TRANSPARENCY
+local espTransparency = CONFIG.DEFAULT_ESP_TRANSPARENCY
+local fov = CONFIG.DEFAULT_FOV
+local guiVisible = true
+
+local lastUpdate = 0
+local activeTargets = {}
+local activeHighlights = {}
+local originalHeadSizes = {}
+local originalHeadTransparency = {}
+local heartbeatConn
+local oldNamecall
+
+-- ===== FILTER =====
+local function isPlayerCharacter(model)
+    if Players:GetPlayerFromCharacter(model) then return true end
+    local char = player.Character
+    if char and (model == char or model:IsDescendantOf(char)) then return true end
+    if model:FindFirstChild("N2A1", true) then return true end
+    for _, v in ipairs(model:GetDescendants()) do
+        if v:IsA("ObjectValue") and v.Value == char then return true end
+    end
+    return false
+end
+
+local function isTarget(model)
+    if not model or not model:IsA("Model") then return false end
+    if isPlayerCharacter(model) then return false end
+    local hasAnim = model:FindFirstChildOfClass("AnimationController") ~= nil
+    local hasRoot = model:FindFirstChild("HumanoidRootPart") ~= nil
+    local hasHead = model:FindFirstChild("Head") ~= nil
+    if hasAnim and hasRoot and hasHead then return true end
+    local lower = model.Name:lower()
+    for name in pairs(TARGET_NAMES) do
+        if lower:find(name) then return true end
+    end
+    return false
+end
+
+local function getTag(model)
+    local lower = model.Name:lower()
+    for name in pairs(TARGET_NAMES) do
+        if lower:find(name) then return name end
+    end
+    return "unknown"
+end
+
+local function getHead(model)
+    local head = model:FindFirstChild("Head")
+    if head and head:IsA("BasePart") then
+        local isAccessory = head:FindFirstChildOfClass("Accessory") ~= nil
+            or (head.Parent and head.Parent:IsA("Accessory"))
+        if not isAccessory then return head end
+    end
+    return nil
+end
+
+local function getRoot(model)
+    return model:FindFirstChild("HumanoidRootPart")
+        or model.PrimaryPart
+        or model:FindFirstChildWhichIsA("BasePart")
+end
+
+local function inRange(model)
+    local root = getRoot(model)
+    if not root then return false end
+    return (root.Position - camera.CFrame.Position).Magnitude <= CONFIG.MAX_DISTANCE
+end
+
+local function scanTargets()
+    local list = {}
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("Model") and isTarget(obj) and inRange(obj) then
+            table.insert(list, obj)
+        end
+    end
+    return list
+end
+
+-- ===== ESP =====
+local function applyHighlight(model)
+    local existing = activeHighlights[model]
+    if existing and existing.Parent then
+        existing.Enabled = espEnabled
+        existing.FillTransparency = espTransparency
+        existing.OutlineTransparency = espTransparency
+        return
+    end
+    local h = Instance.new("Highlight")
+    h.Name = "ESPHighlight"
+    h.Adornee = model
+    h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    h.FillTransparency = espTransparency
+    h.OutlineTransparency = espTransparency
+    local color = COLORS[getTag(model)] or COLORS.unknown
+    h.FillColor = color
+    h.OutlineColor = color
+    h.Enabled = espEnabled
+    h.Parent = model
+    activeHighlights[model] = h
+end
+
+local function removeHighlight(model)
+    local h = activeHighlights[model]
+    if h then
+        if h.Parent then h:Destroy() end
+        activeHighlights[model] = nil
+    end
+end
+
+local function clearHighlights()
+    for model, h in pairs(activeHighlights) do
+        if h and h.Parent then h:Destroy() end
+    end
+    activeHighlights = {}
+end
+
+-- ===== HITBOX =====
+local function expandHead(model)
+    local head = getHead(model)
+    if not head then return end
+    if not originalHeadSizes[head] then
+        originalHeadSizes[head] = head.Size
+    end
+    if originalHeadTransparency[head] == nil then
+        originalHeadTransparency[head] = head.Transparency
+    end
+    local orig = originalHeadSizes[head]
+    head.Size = Vector3.new(orig.X * hitboxScale, orig.Y * hitboxScale, orig.Z * hitboxScale)
+    head.Transparency = headTransparency
+end
+
+local function restoreAllHeads()
+    for head, orig in pairs(originalHeadSizes) do
+        if head and head.Parent then head.Size = orig end
+    end
+    for head, origT in pairs(originalHeadTransparency) do
+        if head and head.Parent then head.Transparency = origT end
+    end
+    originalHeadSizes = {}
+    originalHeadTransparency = {}
+end
+
+-- ===== TARGET UNTUK SILENT AIM =====
+-- Cari target paling dekat dari origin laser senjata
+local function getNearestTarget(origin)
+    local best, bestDist = nil, math.huge
+    for _, model in ipairs(activeTargets) do
+        local aimPart = getHead(model) or getRoot(model)
+        if aimPart then
+            local dist = (aimPart.Position - origin).Magnitude
+            if dist < bestDist then
+                bestDist = dist
+                best = aimPart
+            end
+        end
+    end
+    return best
+end
+
+-- Cek apakah target dalam FOV (sudut dari lookVector kamera)
+local function inFOV(origin, part)
+    local camPos = camera.CFrame.Position
+    local look = camera.CFrame.LookVector
+    local dir = (part.Position - camPos)
+    if dir.Magnitude < 0.01 then return true end
+    local angle = math.deg(math.acos(math.clamp(dir.Unit:Dot(look), -1, 1)))
+    return angle <= fov / 2
+end
+
+local function redirectVector(origin, currentVec)
+    if not silentAimEnabled then return currentVec end
+    local target = getNearestTarget(origin)
+    if not target then return currentVec end
+    if not inFOV(origin, target) then return currentVec end
+    local newDir = target.Position - origin
+    if newDir.Magnitude < 0.01 then return currentVec end
+    return newDir.Unit
+end
+
+-- ===== HOOK FIRESERVER =====
+local okHook, hookErr = pcall(function()
+    oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+        local method = getnamecallmethod()
+        if method == "FireServer" then
+            local ok, isRemote = pcall(function()
+                return self:IsA("RemoteEvent")
+            end)
+            if ok and isRemote then
+                local okName, name = pcall(function() return self.Name end)
+                name = name or ""
+
+                if name == "Shot" then
+                    local origin, dir = ...
+                    if typeof(origin) == "Vector3" and typeof(dir) == "Vector3" then
+                        local newDir = redirectVector(origin, dir)
+                        return oldNamecall(self, origin, newDir)
+                    end
+                elseif name == "GunFire" then
+                    local weapon, origin, dirTable, data, timestamp = ...
+                    if typeof(origin) == "Vector3" and typeof(dirTable) == "table" then
+                        local currentDir = Vector3.new(
+                            tonumber(dirTable[1]) or 0,
+                            tonumber(dirTable[2]) or 0,
+                            tonumber(dirTable[3]) or 0
+                        )
+                        local newDir = redirectVector(origin, currentDir)
+                        local newTable = { newDir.X, newDir.Y, newDir.Z }
+                        return oldNamecall(self, weapon, origin, newTable, data, timestamp)
+                    end
+                end
+            end
+        end
+        return oldNamecall(self, ...)
+    end)
+end)
+
+if not okHook then
+    warn("HOOK GAGAL: " .. tostring(hookErr))
+end
+
+-- ===== REFRESH =====
+local function refresh()
+    activeTargets = scanTargets()
+
+    if espEnabled then
+        for _, model in ipairs(activeTargets) do
+            applyHighlight(model)
+        end
+        for model, _ in pairs(activeHighlights) do
+            if not table.find(activeTargets, model) then
+                removeHighlight(model)
+            end
+        end
+    else
+        clearHighlights()
+    end
+
+    local shouldExpand = hitboxEnabled and (not hitboxOnlyWhenAiming or silentAimEnabled)
+    if shouldExpand then
+        for _, model in ipairs(activeTargets) do
+            expandHead(model)
+        end
+    else
+        restoreAllHeads()
+    end
+end
+
+-- ===== GUI =====
+local function makeDraggable(frame, dragArea)
+    dragArea = dragArea or frame
+    local dragging = false
+    local dragStart, startPos
+    dragArea.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = Vector2.new(input.Position.X, input.Position.Y)
+            startPos = frame.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+            frame.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y
+            )
+        end
+    end)
+end
+
+local function buildGUI()
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "MBOT_GUI"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.Parent = player:WaitForChild("PlayerGui")
+
+    -- FOV Circle (di tengah layar)
+    local fovCircle = Instance.new("Frame")
+    fovCircle.Name = "FOVCircle"
+    fovCircle.Size = UDim2.new(0, 200, 0, 200)
+    fovCircle.Position = UDim2.new(0.5, -100, 0.5, -100)
+    fovCircle.BackgroundTransparency = 1
+    fovCircle.BorderSizePixel = 0
+    fovCircle.Visible = fovCircleEnabled
+    fovCircle.Parent = gui
+
+    local fovCorner = Instance.new("UICorner")
+    fovCorner.CornerRadius = UDim.new(1, 0)
+    fovCorner.Parent = fovCircle
+
+    local fovStroke = Instance.new("UIStroke")
+    fovStroke.Color = Color3.fromRGB(0, 255, 100)
+    fovStroke.Thickness = 1.5
+    fovStroke.Transparency = 0.3
+    fovStroke.Parent = fovCircle
+
+    local function updateFOVCircle()
+        -- radius proporsional dengan FOV
+        local radius = (fov / 120) * 120 -- baseline 120 fov = 120px radius
+        fovCircle.Size = UDim2.new(0, radius * 2, 0, radius * 2)
+        fovCircle.Position = UDim2.new(0.5, -radius, 0.5, -radius)
+        fovCircle.Visible = fovCircleEnabled
+    end
+
+    -- Panel
+    local panel = Instance.new("Frame")
+    panel.Name = "Panel"
+    panel.Size = UDim2.new(0, 170, 0, 220)
+    panel.Position = UDim2.new(0, 20, 0, 20)
+    panel.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+    panel.BackgroundTransparency = 0.15
+    panel.BorderSizePixel = 0
+    panel.Parent = gui
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 8)
+    corner.Parent = panel
+
+    -- Header
+    local header = Instance.new("Frame")
+    header.Size = UDim2.new(1, 0, 0, 28)
+    header.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+    header.BackgroundTransparency = 0.1
+    header.BorderSizePixel = 0
+    header.Parent = panel
+    local hc = Instance.new("UICorner")
+    hc.CornerRadius = UDim.new(0, 8)
+    hc.Parent = header
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -40, 1, 0)
+    title.Position = UDim2.new(0, 8, 0, 0)
+    title.BackgroundTransparency = 1
+    title.Text = "MBOT"
+    title.TextColor3 = Color3.fromRGB(200, 200, 210)
+    title.TextSize = 14
+    title.Font = Enum.Font.GothamBold
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = header
+
+    local hideBtn = Instance.new("TextButton")
+    hideBtn.Size = UDim2.new(0, 24, 0, 24)
+    hideBtn.Position = UDim2.new(1, -28, 0, 2)
+    hideBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
+    hideBtn.BorderSizePixel = 0
+    hideBtn.Text = "–"
+    hideBtn.TextColor3 = Color3.fromRGB(220, 220, 230)
+    hideBtn.TextSize = 16
+    hideBtn.Font = Enum.Font.GothamBold
+    hideBtn.Parent = header
+    local hbc = Instance.new("UICorner")
+    hbc.CornerRadius = UDim.new(0, 6)
+    hbc.Parent = hideBtn
+
+    -- Scroll body
+    local body = Instance.new("ScrollingFrame")
+    body.Name = "Body"
+    body.Size = UDim2.new(1, -8, 1, -36)
+    body.Position = UDim2.new(0, 4, 0, 32)
+    body.BackgroundTransparency = 1
+    body.BorderSizePixel = 0
+    body.ScrollBarThickness = 4
+    body.ScrollBarImageColor3 = Color3.fromRGB(80, 80, 100)
+    body.CanvasSize = UDim2.new(0, 0, 0, 0)
+    body.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    body.Parent = panel
+
+    local layout = Instance.new("UIListLayout")
+    layout.Padding = UDim.new(0, 6)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.Parent = body
+
+    local function makeToggle(name, order, getter, setter)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1, -6, 0, 28)
+        btn.LayoutOrder = order
+        btn.BackgroundColor3 = Color3.fromRGB(40, 40, 50)
+        btn.BorderSizePixel = 0
+        btn.TextColor3 = Color3.fromRGB(180, 180, 190)
+        btn.TextSize = 12
+        btn.Font = Enum.Font.Gotham
+        btn.Parent = body
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 6)
+        c.Parent = btn
+
+        local function refreshBtn()
+            local state = getter()
+            btn.Text = name .. ": " .. (state and "ON" or "OFF")
+            btn.BackgroundColor3 = state and Color3.fromRGB(50, 120, 70)
+                or Color3.fromRGB(40, 40, 50)
+            btn.TextColor3 = state and Color3.fromRGB(230, 255, 230)
+                or Color3.fromRGB(180, 180, 190)
+        end
+
+        btn.MouseButton1Click:Connect(function()
+            setter(not getter())
+            refreshBtn()
+        end)
+        refreshBtn()
+        return btn
+    end
+
+    makeToggle("ESP", 1,
+        function() return espEnabled end,
+        function(v) espEnabled = v; if not v then clearHighlights() end end)
+
+    makeToggle("Silent Aim", 2,
+        function() return silentAimEnabled end,
+        function(v) silentAimEnabled = v end)
+
+    makeToggle("Hitbox", 3,
+        function() return hitboxEnabled end,
+        function(v) hitboxEnabled = v; if not v then restoreAllHeads() end end)
+
+    makeToggle("FOV Circle", 4,
+        function() return fovCircleEnabled end,
+        function(v) fovCircleEnabled = v; updateFOVCircle() end end)
+
+    local function makeSlider(order, labelText, getValue, setValue, minV, maxV, step, color, isInteger)
+        local label = Instance.new("TextLabel")
+        label.Size = UDim2.new(1, -6, 0, 16)
+        label.LayoutOrder = order
+        label.BackgroundTransparency = 1
+        label.Text = labelText .. ": " .. (isInteger and tostring(math.floor(getValue())) or string.format("%.2f", getValue()))
+        label.TextColor3 = Color3.fromRGB(180, 180, 190)
+        label.TextSize = 11
+        label.Font = Enum.Font.Gotham
+        label.TextXAlignment = Enum.TextXAlignment.Left
+        label.Parent = body
+
+        local slider = Instance.new("TextButton")
+        slider.Size = UDim2.new(1, -6, 0, 18)
+        slider.LayoutOrder = order + 0.5
+        slider.BackgroundColor3 = Color3.fromRGB(50, 50, 60)
+        slider.BorderSizePixel = 0
+        slider.Text = ""
+        slider.Parent = body
+        local sc = Instance.new("UICorner")
+        sc.CornerRadius = UDim.new(0, 6)
+        sc.Parent = slider
+
+        local fill = Instance.new("Frame")
+        local initRatio = (getValue() - minV) / (maxV - minV)
+        fill.Size = UDim2.new(math.clamp(initRatio, 0, 1), 0, 1, 0)
+        fill.BackgroundColor3 = color
+        fill.BorderSizePixel = 0
+        fill.Parent = slider
+        local fc = Instance.new("UICorner")
+        fc.CornerRadius = UDim.new(0, 6)
+        fc.Parent = fill
+
+        local dragging = false
+        local function update(input)
+            local abs = slider.AbsolutePosition
+            local size = slider.AbsoluteSize
+            local x = math.clamp((input.Position.X - abs.X) / size.X, 0, 1)
+            local val = minV + (maxV - minV) * x
+            val = math.floor(val / step + 0.5) * step
+            setValue(val)
+            fill.Size = UDim2.new(x, 0, 1, 0)
+            label.Text = labelText .. ": " .. (isInteger and tostring(math.floor(val)) or string.format("%.2f", val))
+        end
+
+        slider.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = true
+                update(input)
+            end
+        end)
+
+        UserInputService.InputChanged:Connect(function(input)
+            if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+                or input.UserInputType == Enum.UserInputType.Touch) then
+                update(input)
+            end
+        end)
+
+        UserInputService.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = false
+            end
+        end)
+
+        return {label = label, slider = slider, fill = fill}
+    end
+
+    makeSlider(5, "FOV",
+        function() return fov end,
+        function(v) fov = v; updateFOVCircle() end,
+        CONFIG.MIN_FOV, CONFIG.MAX_FOV, CONFIG.FOV_STEP,
+        Color3.fromRGB(100, 180, 100), true)
+
+    makeSlider(7, "Hitbox Size",
+        function() return hitboxScale end,
+        function(v) hitboxScale = v end,
+        CONFIG.MIN_HITBOX_SCALE, CONFIG.MAX_HITBOX_SCALE, CONFIG.HITBOX_STEP,
+        Color3.fromRGB(80, 140, 200))
+
+    makeSlider(9, "Head Transparency",
+        function() return headTransparency end,
+        function(v)
+            headTransparency = v
+            for head, _ in pairs(originalHeadSizes) do
+                if head and head.Parent then
+                    head.Transparency = v
+                end
+            end
+        end,
+        0, 1, 0.05,
+        Color3.fromRGB(200, 140, 80))
+
+    makeSlider(11, "ESP Transparency",
+        function() return espTransparency end,
+        function(v)
+            espTransparency = v
+            for _, h in pairs(activeHighlights) do
+                if h and h.Parent then
+                    h.FillTransparency = v
+                    h.OutlineTransparency = v
+                end
+            end
+        end,
+        CONFIG.ESP_TRANSPARENCY_MIN, CONFIG.ESP_TRANSPARENCY_MAX,
+        CONFIG.ESP_TRANSPARENCY_STEP,
+        Color3.fromRGB(140, 200, 140))
+
+    local bodyHidden = false
+    hideBtn.MouseButton1Click:Connect(function()
+        bodyHidden = not bodyHidden
+        body.Visible = not bodyHidden
+        panel.Size = bodyHidden and UDim2.new(0, 170, 0, 28)
+            or UDim2.new(0, 170, 0, 220)
+        hideBtn.Text = bodyHidden and "+" or "–"
+    end)
+
+    makeDraggable(panel, header)
+    updateFOVCircle()
+    return gui, panel, header, body, hideBtn
+end
+
+-- ===== INIT =====
+local gui, panel, header, body, hideBtn = buildGUI()
+
+-- ===== MAIN LOOP =====
+heartbeatConn = RunService.Heartbeat:Connect(function()
+    if os.clock() - lastUpdate >= CONFIG.REFRESH_RATE then
+        lastUpdate = os.clock()
+        refresh()
+    end
+end)
+
+-- ===== PC INPUT =====
+UserInputService.InputBegan:Connect(function(input, processed)
+    if processed then return end
+    if input.KeyCode == CONFIG.SILENT_TOGGLE_KEY_PC then
+        silentAimEnabled = not silentAimEnabled
+        print("SILENT AIM:", silentAimEnabled and "ON" or "OFF")
+    elseif input.KeyCode == CONFIG.GUI_HIDE_KEY_PC then
+        guiVisible = not guiVisible
+        panel.Visible = guiVisible
+    end
+end)
+
+-- ===== CLEANUP =====
+script.Destroying:Connect(function()
+    if heartbeatConn then heartbeatConn:Disconnect() end
+    restoreAllHeads()
+    clearHighlights()
+    if gui then gui:Destroy() end
+end)
