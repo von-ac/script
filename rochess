@@ -1,7 +1,6 @@
 -- ============================================================
--- MBOT CHESS v10.1 — FULL
--- Engine: v9.1 (material, quality, PGN, GM, auto actions)
--- UI: ZyronX-style (sidebar, search, bounce, blur, sounds)
+-- MBOT CHESS v10.2 — FULL
+-- v10.1 logic + resize + rich info + play/float drag + flicker fix
 -- ============================================================
 local P=game:GetService("Players")
 local RS=game:GetService("ReplicatedStorage")
@@ -17,10 +16,11 @@ end)
 for _,nm in ipairs({
  "MBOT_CHESS_V2","MBOT_CHESS_V3","MBOT_CHESS_V4","MBOT_CHESS_V5",
  "MBOT_CHESS_V6","MBOT_CHESS_V7","MBOT_CHESS_V8","MBOT_CHESS_V9",
- "MBOT_CHESS_V91","MBOT_CHESS_V10","MBOT_CHESS_V101",
+ "MBOT_CHESS_V91","MBOT_CHESS_V10","MBOT_CHESS_V101","MBOT_CHESS_V102",
  "MBOT_INFO_V2","MBOT_INFO_V3","MBOT_INFO_V4","MBOT_INFO_V5",
  "MBOT_INFO_V6","MBOT_INFO_V7","MBOT_INFO_V8","MBOT_INFO_V9","MBOT_INFO_V91",
- "MBOT_INFO_V10","MBOT_INFO_V101","MBOT_DROPDOWN","MBOT_TOAST","MBOT_GRAPH"
+ "MBOT_INFO_V10","MBOT_INFO_V101","MBOT_INFO_V102",
+ "MBOT_DROPDOWN","MBOT_TOAST","MBOT_GRAPH"
 }) do
  local pg0=pl:FindFirstChild("PlayerGui")
  if pg0 then
@@ -153,7 +153,7 @@ local function discoverModules()
 end
 
 if not discoverModules() then
- warn("MBOT CHESS v10.1: modul game tidak ditemukan.")
+ warn("MBOT CHESS v10.2: modul game tidak ditemukan.")
  return
 end
 
@@ -323,7 +323,7 @@ local function parseFenBoard(fen)
 end
 
 -- ============================================================
--- MATERIAL / QUALITY / PGN HELPERS
+-- MATERIAL / QUALITY / PGN
 -- ============================================================
 local PIECE_VAL={P=1,N=3,B=3,R=5,Q=9,K=0}
 
@@ -356,9 +356,7 @@ local function classifyOppMove(delta)
 end
 
 local function toOurScore(raw,weWhite)
- if SCORE_WHITE_CENTRIC then
-  return weWhite and raw or -raw
- end
+ if SCORE_WHITE_CENTRIC then return weWhite and raw or -raw end
  return raw
 end
 
@@ -394,7 +392,7 @@ local function exportPGNForSession(s)
   end
  end
  local pgn=string.format(
-  '[Event "MBOT CHESS v10.1"]\n[Site "Roblox"]\n[Date "%s"]\n[Round "1"]\n[White "%s"]\n[Black "%s"]\n[Result "%s"]\n\n%s %s',
+  '[Event "MBOT CHESS v10.2"]\n[Site "Roblox"]\n[Date "%s"]\n[Round "1"]\n[White "%s"]\n[Black "%s"]\n[Result "%s"]\n\n%s %s',
   date,white,black,result,table.concat(mt," "),result
  )
  return pgn,nil
@@ -542,7 +540,6 @@ local function evaluateStrategicFen(fen)
  end
  if bishops.w>=2 then out.bishop=out.bishop+25 end
  if bishops.b>=2 then out.bishop=out.bishop-25 end
-
  local pawnCountByFile={w={},b={}}
  for _,side in ipairs({"w","b"}) do
   for _,pawn in ipairs(pawns[side]) do
@@ -569,7 +566,6 @@ local function evaluateStrategicFen(fen)
    end
   end
  end
-
  for _,side in ipairs({"w","b"}) do
   for _,rq in ipairs(rooksQueens[side]) do
    local own=(pawnCountByFile[side][rq.file] or 0)>0
@@ -581,7 +577,6 @@ local function evaluateStrategicFen(fen)
    end
   end
  end
-
  for _,side in ipairs({"w","b"}) do
   local ksq=kingSq[side]
   if ksq then
@@ -679,6 +674,7 @@ local S={
  lastOppMoveQuality=nil,lastOppMoveQualityColor=nil,
  lastOppMoveDelta=0,lastOppMoveQualitySan=nil,lastOppMoveQualityAt=0,
  pgnArchive={},
+ arrowDirtyUntil=0,
 }
 
 -- ============================================================
@@ -746,9 +742,7 @@ end
 -- ============================================================
 local function updateOpening(s)
  if not s then
-  S.openingName="menunggu"
-  S.openingChosen=nil
-  S.openingDeviation=false
+  S.openingName="menunggu" S.openingChosen=nil S.openingDeviation=false
   return
  end
  local ucis=s.ucis or {}
@@ -757,8 +751,7 @@ local function updateOpening(s)
  local isWhite=(myColor==1)
 
  if #ucis==0 then
-  S.openingChosen=nil
-  S.openingDeviation=false
+  S.openingChosen=nil S.openingDeviation=false
   if isWhite then
    if CFG.OpeningName=="Random" then
     local cands={}
@@ -771,8 +764,7 @@ local function updateOpening(s)
    else
     for _,op in ipairs(OPENINGS) do
      if op.name==CFG.OpeningName and op.color=="white" then
-      S.openingChosen=op
-      break
+      S.openingChosen=op break
      end
     end
    end
@@ -785,8 +777,7 @@ local function updateOpening(s)
 
  if not S.openingChosen then
   if S.openingDeviation then
-   S.openingName="Out of Book"
-   return
+   S.openingName="Out of Book" return
   end
   if CFG.OpeningName=="Random" then
    local cands={}
@@ -825,19 +816,15 @@ local function updateOpening(s)
  if op then
   local ok=true
   for i=1,#ucis do
-   if op.moves[i]~=string.lower(ucis[i]) then
-    ok=false break
-   end
+   if op.moves[i]~=string.lower(ucis[i]) then ok=false break end
   end
   if not ok or #ucis>#op.moves then
-   S.openingDeviation=true
-   S.openingName="Out of Book"
+   S.openingDeviation=true S.openingName="Out of Book"
   else
    S.openingName=op.name
   end
  else
-  S.openingName="Out of Book"
-  S.openingDeviation=true
+  S.openingName="Out of Book" S.openingDeviation=true
  end
 end
 
@@ -904,20 +891,16 @@ local function clearHintVisual()
   end)
  end
  hintActive=false
- S.appliedUci=nil
- S.appliedGmUci=nil
- S.appliedBoard=nil
- S.appliedFen=nil
- S.hintHistory={}
- S.pvCandidates={}
+ S.appliedUci=nil S.appliedGmUci=nil S.appliedBoard=nil S.appliedFen=nil
+ S.hintHistory={} S.pvCandidates={}
 end
 
 local function renderHintLayers(force)
- if not CFG.Hint or not S.isMyTurn or not S.fen then return end
+ if not CFG.Hint or not S.isMyTurn or not S.fen then return false end
  local b=App and App.board
- if not b then return end
+ if not b then return false end
  if not force and S.appliedFen==S.fen and S.appliedUci==S.bestUci
-    and S.appliedGmUci==S.gmUci and S.appliedBoard==b then return end
+    and S.appliedGmUci==S.gmUci and S.appliedBoard==b then return false end
  local ok=pcall(function()
   if S.bestUci then
    local from,to=algToIdx(S.bestUci:sub(1,2)),algToIdx(S.bestUci:sub(3,4))
@@ -989,6 +972,7 @@ local function renderHintLayers(force)
   S.appliedBoard=b
   S.appliedFen=S.fen
  end
+ return ok==true
 end
 
 local function applyHintVisual(uci,force)
@@ -1113,27 +1097,18 @@ local function updateBest(fen,r,forceVisual)
  if not forceVisual and S.bestResult and rDepth<curDepth then return end
  local oldUci=S.bestUci
  if oldUci and oldUci~=r.best and S.fen==fen then
-  addHintCandidate(oldUci)
-  S.pvCandidates={}
+  addHintCandidate(oldUci) S.pvCandidates={}
  end
  for i=#S.hintHistory,1,-1 do
   if S.hintHistory[i].uci==r.best then table.remove(S.hintHistory,i) end
  end
- S.bestResult=r
- S.bestUci=r.best
- S.bestDepth=rDepth
+ S.bestResult=r S.bestUci=r.best S.bestDepth=rDepth
  S.bestSan=toSan(fen,r.best)
  local cp=cpOf(r)
- S.lastEvalCp=cp
- S.lastEvalWinPct=winPct(cp)
+ S.lastEvalCp=cp S.lastEvalWinPct=winPct(cp)
  local found=false
  for _,entry in ipairs(S.evalHistory) do
-  if entry.fen==fen then
-   entry.score=cp
-   entry.depth=S.bestDepth
-   found=true
-   break
-  end
+  if entry.fen==fen then entry.score=cp entry.depth=S.bestDepth found=true break end
  end
  if not found then
   S.evalHistory[#S.evalHistory+1]={fen=fen,score=cp,depth=S.bestDepth}
@@ -1208,9 +1183,7 @@ local function buildPVCandidates(fen,moves,best,myGen)
  table.sort(results,function(a,b) return (a.score or -999999)>(b.score or -999999) end)
  local principal={uci=best,score=principalScore,depth=S.bestDepth or 0,san=S.bestSan}
  local ordered={principal}
- for _,item in ipairs(results) do
-  ordered[#ordered+1]=item
- end
+ for _,item in ipairs(results) do ordered[#ordered+1]=item end
  S.pvCandidates=ordered
  if updateGrandmasterChoice then pcall(updateGrandmasterChoice,fen) end
  if CFG.Hint and S.isMyTurn then renderHintLayers(true) end
@@ -1267,8 +1240,7 @@ local function startAnalysis(fen,moves,force)
  S.deepReady=false
  S.thinking=true
  if force then
-  S.bestDepth=-1
-  S.pvCandidates={}
+  S.bestDepth=-1 S.pvCandidates={}
   if CFG.Hint then renderHintLayers(true) end
  end
  task.spawn(function()
@@ -1315,13 +1287,8 @@ local function startAnalysis(fen,moves,force)
     S.analysisRuns=(S.analysisRuns or 0)+1
    end
   end)
-  if not okAll then
-   warn("MBOT search err: "..tostring(err))
-  end
-  if myGen==searchGen then
-   S.thinking=false
-   analyzing=false
-  end
+  if not okAll then warn("MBOT search err: "..tostring(err)) end
+  if myGen==searchGen then S.thinking=false analyzing=false end
  end)
 end
 
@@ -1338,7 +1305,6 @@ local function chooseMove(s,res,fen,moves)
  local acc=prof.acc
  if acc>=100 or res.mate then return res.best end
  if math.random(1,100)<=acc then return res.best end
-
  local weWhite=(s and s.myColor==1)
  local bestVal
  if SCORE_WHITE_CENTRIC then
@@ -1346,7 +1312,6 @@ local function chooseMove(s,res,fen,moves)
  else
   bestVal=cpOf(res)
  end
-
  local legal={}
  for _,u in ipairs(getLegalUcis(s,fen)) do
   if u~=res.best then legal[#legal+1]=u end
@@ -1408,12 +1373,10 @@ local function autoPlayTick()
  if not CFG.AutoPlay then return end
  local s=S.session
  if not s or s.over then
-  S.pendingMove=nil S.pendingSession=nil S.pendingAuto=false
-  return
+  S.pendingMove=nil S.pendingSession=nil S.pendingAuto=false return
  end
  if not checkMyTurn(s) then
-  S.pendingMove=nil S.pendingSession=nil S.pendingAuto=false
-  return
+  S.pendingMove=nil S.pendingSession=nil S.pendingAuto=false return
  end
  local fen=S.fen
  if not fen or S.commitBlockedFen==fen then return end
@@ -1433,7 +1396,6 @@ local function autoPlayTick()
  if S.pendingMove then
   if S.pendingFen~=fen or S.pendingSession~=s then S.pendingMove=nil else return end
  end
-
  local bookUci=getBookMove(s)
  if bookUci and isLegalMove(s,bookUci) then
   S.pendingMove=bookUci
@@ -1444,18 +1406,13 @@ local function autoPlayTick()
   S.pendingAt=os.clock()
   return
  end
-
  local remain=remainMs(s)
  if not S.deepReady and remain>2000 then
-  if not analyzing or analyzeFen~=fen then
-   startAnalysis(fen,s.ucis or {})
-  end
+  if not analyzing or analyzeFen~=fen then startAnalysis(fen,s.ucis or {}) end
   return
  end
  if not S.bestUci or not S.bestResult then
-  if not analyzing or analyzeFen~=fen then
-   startAnalysis(fen,s.ucis or {})
-  end
+  if not analyzing or analyzeFen~=fen then startAnalysis(fen,s.ucis or {}) end
   return
  end
  local uci=chooseMove(s,S.bestResult,fen,s.ucis or {})
@@ -1476,14 +1433,11 @@ local function processPending()
  local fen=S.pendingFen
  local wasAuto=S.pendingAuto==true
  if not s or s~=S.pendingSession or s.over or fen~=S.fen or not checkMyTurn(s) then
-  S.pendingMove=nil S.pendingSession=nil S.pendingAuto=false
-  return
+  S.pendingMove=nil S.pendingSession=nil S.pendingAuto=false return
  end
  if not isLegalMove(s,uci) then
   S.pendingMove=nil S.pendingSession=nil S.pendingAuto=false
-  S.deepReady=false
-  analyzeFen=nil
-  return
+  S.deepReady=false analyzeFen=nil return
  end
  local san=S.pendingSan or toSan(fen,uci)
  S.pendingMove=nil S.pendingSession=nil S.pendingAuto=false
@@ -1500,9 +1454,7 @@ local function processPending()
     end
    end
   end
-  analyzeFen=nil
-  S.bestDepth=-1
-  return
+  analyzeFen=nil S.bestDepth=-1 return
  end
  S.autoCommitFailures=0
  S.lastCommittedFen=fen
@@ -1511,15 +1463,10 @@ local function processPending()
  S.commitStallNotified=false
  S.lastPlayedSan=san or "-"
  S.movesPlayed=(S.movesPlayed or 0)+1
- S.pendingSan=nil
- S.pendingFen=nil
- S.bestUci=nil
- S.bestSan=nil
- S.bestResult=nil
- S.bestDepth=-1
+ S.pendingSan=nil S.pendingFen=nil
+ S.bestUci=nil S.bestSan=nil S.bestResult=nil S.bestDepth=-1
  S.pvCandidates={}
- S.gmUci=nil
- S.gmExplanation="Menunggu posisi berikutnya."
+ S.gmUci=nil S.gmExplanation="Menunggu posisi berikutnya."
  S.hintHistory={}
  S.deepReady=false
  clearHintVisual()
@@ -1540,8 +1487,7 @@ local function updateLastMoveFromUcis(s)
     S.lastOpponentMoveSan=san
     S.lastOpponentMoveAt=os.clock()
    end
-   S.lastPlayedSan=san
-   return
+   S.lastPlayedSan=san return
   end
  end
  clearLastMove()
@@ -1550,30 +1496,18 @@ end
 local function readState()
  local s=App and App.session
  if not s then
-  S.session=nil
-  S.fen=nil
-  S.thinking=false
-  S.deepReady=false
-  S.isMyTurn=false
-  S.openingName="menunggu"
-  S.openingChosen=nil
-  S.openingDeviation=false
-  S.trackedSession=nil
-  S.pendingMove=nil
-  S.pendingSession=nil S.pendingAuto=false
+  S.session=nil S.fen=nil S.thinking=false S.deepReady=false S.isMyTurn=false
+  S.openingName="menunggu" S.openingChosen=nil S.openingDeviation=false
+  S.trackedSession=nil S.pendingMove=nil S.pendingSession=nil S.pendingAuto=false
   S.gmUci=nil S.gmExplanation="Menunggu analisis posisi." S.gmScore=nil S.gmGap=nil S.gmBreakdown=nil
   S.commitAwaitFen=nil S.commitAwaitRetries=0 S.lastCommittedFen=nil
   S.commitBlockedFen=nil S.commitStallNotified=false
   S.bestUci=nil S.bestSan=nil S.bestResult=nil S.bestDepth=-1
-  S.hintHistory={} S.pvCandidates={} S.evalHistory={}
-  S.evalGraphData={}
-  S.legalMoveCount=0
-  S.autoResignFired=false
-  S.autoDrawFired=false
+  S.hintHistory={} S.pvCandidates={} S.evalHistory={} S.evalGraphData={}
+  S.legalMoveCount=0 S.autoResignFired=false S.autoDrawFired=false
   legalCacheSession,legalCacheFen,legalCacheList=nil,nil,nil
   analyzeFen=nil
-  clearHintVisual()
-  clearLastMove()
+  clearHintVisual() clearLastMove()
   return
  end
  S.session=s
@@ -1586,8 +1520,7 @@ local function readState()
    end
   end
   S.trackedSession=s
-  S.openingChosen=nil
-  S.openingDeviation=false
+  S.openingChosen=nil S.openingDeviation=false
   S.bestUci=nil S.bestSan=nil S.bestResult=nil S.bestDepth=-1
   S.pendingMove=nil S.pendingSession=nil S.pendingAuto=false
   S.lastCommittedFen=nil S.commitAwaitFen=nil S.commitAwaitRetries=0
@@ -1596,14 +1529,10 @@ local function readState()
   S.pvCandidates={} S.hintHistory={} S.evalHistory={} S.evalGraphData={}
   S.legalMoveCount=0
   legalCacheSession,legalCacheFen,legalCacheList=nil,nil,nil
-  analyzeFen=nil
-  S.deepReady=false
-  S.autoResignFired=false
-  S.autoDrawFired=false
-  S.gameStartedAt=os.clock()
-  S.movesPlayed=0
-  clearHintVisual()
-  clearLastMove()
+  analyzeFen=nil S.deepReady=false
+  S.autoResignFired=false S.autoDrawFired=false
+  S.gameStartedAt=os.clock() S.movesPlayed=0
+  clearHintVisual() clearLastMove()
  end
  local ok,fen=pcall(function() return s.engine:getFen() end)
  if not ok or not fen then return end
@@ -1618,11 +1547,8 @@ local function readState()
   S.fen=fen
   S.pendingMove=nil S.pendingSession=nil S.pendingAuto=false
   S.commitAwaitFen=nil S.commitAwaitRetries=0 S.commitBlockedFen=nil
-  S.lastCommittedFen=nil S.commitStallNotified=false
-  S.pendingFen=nil
-  analyzeFen=nil
-  S.deepReady=false
-  S.isMyTurn=isMine
+  S.lastCommittedFen=nil S.commitStallNotified=false S.pendingFen=nil
+  analyzeFen=nil S.deepReady=false S.isMyTurn=isMine
   S.bestUci=nil S.bestSan=nil S.bestResult=nil S.bestDepth=-1
   S.pvCandidates={}
   S.gmUci=nil S.gmExplanation="Menghitung rencana posisi." S.gmScore=nil S.gmGap=nil S.gmBreakdown=nil
@@ -1637,12 +1563,8 @@ local function readState()
  else
   if S.isMyTurn~=isMine then
    S.isMyTurn=isMine
-   if not isMine then
-    clearHintVisual()
-   else
-    if CFG.Hint and S.bestUci then
-     applyHintVisual(S.bestUci,true)
-    end
+   if not isMine then clearHintVisual() else
+    if CFG.Hint and S.bestUci then applyHintVisual(S.bestUci,true) end
     if not s.over and (CFG.Hint or CFG.AutoPlay) then
      startAnalysis(fen,s.ucis or {})
     end
@@ -1664,27 +1586,19 @@ local function checkAutoActions()
  if not s or s.over or not S.isMyTurn or not S.bestResult then return end
  local weWhite=(s.myColor==1)
  local ourCp
- if SCORE_WHITE_CENTRIC then
-  ourCp=cpOf(S.bestResult)*(weWhite and 1 or -1)
- else
-  ourCp=cpOf(S.bestResult)
- end
+ if SCORE_WHITE_CENTRIC then ourCp=cpOf(S.bestResult)*(weWhite and 1 or -1)
+ else ourCp=cpOf(S.bestResult) end
  if CFG.AutoResign and not S.autoResignFired then
   if ourCp<=CFG.AutoResignThreshold and not S.bestResult.mate then
    S.autoResignFired=true
-   if type(s.resign)=="function" then
-    pcall(s.resign,s)
-   end
+   if type(s.resign)=="function" then pcall(s.resign,s) end
   end
  end
  if CFG.AutoDrawOffer and not S.autoDrawFired then
   if math.abs(ourCp)<=CFG.AutoDrawThreshold and (s.full or 0)>=30 and not S.bestResult.mate then
    S.autoDrawFired=true
-   if type(s.offerDraw)=="function" then
-    pcall(s.offerDraw,s)
-   elseif type(s.drawOffer)=="function" then
-    pcall(s.drawOffer,s)
-   end
+   if type(s.offerDraw)=="function" then pcall(s.offerDraw,s)
+   elseif type(s.drawOffer)=="function" then pcall(s.drawOffer,s) end
   end
  end
 end
@@ -1697,12 +1611,8 @@ local function playSound(kind)
  pcall(function()
   local snd=Instance.new("Sound")
   snd.Volume=0.3
-  if kind=="move" then
-   snd.SoundId="rbxassetid://9120386436"
-  elseif kind=="check" then
-   snd.SoundId="rbxassetid://9120386436"
-   snd.PlaybackSpeed=1.5
-  end
+  if kind=="move" then snd.SoundId="rbxassetid://9120386436"
+  elseif kind=="check" then snd.SoundId="rbxassetid://9120386436" snd.PlaybackSpeed=1.5 end
   snd.Parent=SoundService
   snd:Play()
   task.delay(1,function() pcall(function() snd:Destroy() end) end)
@@ -1736,8 +1646,7 @@ local function PlayUISound(id,vol)
  if type(id)~="string" or id=="" then return end
  local s=Instance.new("Sound")
  s.Name="MBOT_UI_Sound"
- s.SoundId=id
- s.Volume=(vol or 0.5)
+ s.SoundId=id s.Volume=(vol or 0.5)
  s.Parent=SoundService
  s.Ended:Connect(function() if s.Parent then s:Destroy() end end)
  s:Play()
@@ -1784,15 +1693,11 @@ local function AddBounce(button,scaleFactor)
  local down=T:Create(scaleObj,TI.Fast,{Scale=1})
  button.InputBegan:Connect(function(input)
   if input.UserInputType==Enum.UserInputType.MouseButton1
-     or input.UserInputType==Enum.UserInputType.Touch then
-   up:Play()
-  end
+     or input.UserInputType==Enum.UserInputType.Touch then up:Play() end
  end)
  button.InputEnded:Connect(function(input)
   if input.UserInputType==Enum.UserInputType.MouseButton1
-     or input.UserInputType==Enum.UserInputType.Touch then
-   down:Play()
-  end
+     or input.UserInputType==Enum.UserInputType.Touch then down:Play() end
  end)
 end
 
@@ -1810,6 +1715,9 @@ local function MakeDraggable(topbar,object,canDrag)
  local function MoveTo(position)
   if not dragging or not object or not object.Parent then return end
   local delta=(position-dragStart)/math.max(ActiveGlobalScale,0.05)
+  if math.abs(delta.X)>4 or math.abs(delta.Y)>4 then
+   object:SetAttribute("MBOT_Dragged",true)
+  end
   object.Position=UDim2.new(
    startPos.X.Scale,startPos.X.Offset+delta.X,
    startPos.Y.Scale,startPos.Y.Offset+delta.Y
@@ -1820,6 +1728,7 @@ local function MakeDraggable(topbar,object,canDrag)
   if input.UserInputType~=Enum.UserInputType.MouseButton1
      and input.UserInputType~=Enum.UserInputType.Touch then return end
   if canDrag and not canDrag() then return end
+  object:SetAttribute("MBOT_Dragged",false)
   activeInput=input
   activeInputType=input.UserInputType
   dragStart=input.Position
@@ -1834,14 +1743,10 @@ local function MakeDraggable(topbar,object,canDrag)
    end)
   else
    changedConn=U.InputChanged:Connect(function(inp)
-    if inp.UserInputType==Enum.UserInputType.MouseMovement then
-     MoveTo(inp.Position)
-    end
+    if inp.UserInputType==Enum.UserInputType.MouseMovement then MoveTo(inp.Position) end
    end)
    endedConn=U.InputEnded:Connect(function(inp)
-    if inp.UserInputType==Enum.UserInputType.MouseButton1 then
-     StopDragging()
-    end
+    if inp.UserInputType==Enum.UserInputType.MouseButton1 then StopDragging() end
    end)
   end
  end)
@@ -1857,7 +1762,7 @@ local function corner(i,r) mk("UICorner",{CornerRadius=UDim.new(0,r)},i) end
 local function stroke(i,c,t,tr) mk("UIStroke",{Color=c or COL.stroke,Thickness=t or 1,Transparency=tr or 0.2},i) end
 
 local pg=pl:WaitForChild("PlayerGui")
-local gui=mk("ScreenGui",{Name="MBOT_CHESS_V101",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=100},pg)
+local gui=mk("ScreenGui",{Name="MBOT_CHESS_V102",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=100},pg)
 local ddGui=mk("ScreenGui",{Name="MBOT_DROPDOWN",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=200},pg)
 local toastGui=mk("ScreenGui",{Name="MBOT_TOAST",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=250},pg)
 
@@ -1924,7 +1829,7 @@ mk("UIGradient",{Color=ColorSequence.new(COL.accent,COL.accentD),Rotation=45},lo
 mk("TextLabel",{Size=UDim2.fromOffset(180,22),Position=UDim2.fromOffset(44,6),BackgroundTransparency=1,
  Text="MBOT CHESS",TextColor3=COL.text,TextSize=15,Font=Enum.Font.GothamBold,TextXAlignment=Enum.TextXAlignment.Left},header)
 mk("TextLabel",{Size=UDim2.fromOffset(180,14),Position=UDim2.fromOffset(44,26),BackgroundTransparency=1,
- Text="v10.1 · ZyronX UI",TextColor3=COL.sub,TextSize=9,Font=Enum.Font.GothamMedium,TextXAlignment=Enum.TextXAlignment.Left},header)
+ Text="v10.2 · ZyronX UI",TextColor3=COL.sub,TextSize=9,Font=Enum.Font.GothamMedium,TextXAlignment=Enum.TextXAlignment.Left},header)
 
 local statusDot=mk("Frame",{Size=UDim2.fromOffset(8,8),Position=UDim2.new(1,-108,0.5,-4),BackgroundColor3=COL.sub,BorderSizePixel=0},header)
 corner(statusDot,4)
@@ -1951,8 +1856,7 @@ local closeBtn=mk("TextButton",{
 corner(closeBtn,6) AddBounce(closeBtn)
 closeBtn.MouseButton1Click:Connect(function()
  PlayUISound(UI_SOUND_IDS.Confirm)
- CFG.AutoPlay=false
- CFG.Hint=false
+ CFG.AutoPlay=false CFG.Hint=false
  S.pendingMove=nil S.pendingSession=nil S.pendingAuto=false
  clearHintVisual() clearLastMove() closeDropdown()
  win.Visible=false floatBtn.Visible=true
@@ -1986,6 +1890,67 @@ local content=mk("Frame",{
  BackgroundTransparency=1,BorderSizePixel=0
 },win)
 
+-- ============================================================
+-- RESIZE HANDLE (new v10.2)
+-- ============================================================
+local resizeHandle=mk("TextButton",{
+ Size=UDim2.fromOffset(24,24),
+ Position=UDim2.new(1,-24,1,-24),
+ BackgroundColor3=COL.card,BorderSizePixel=0,Text="",
+ AutoButtonColor=false,ZIndex=5
+},win)
+corner(resizeHandle,6)
+mk("TextLabel",{
+ Size=UDim2.fromScale(1,1),BackgroundTransparency=1,
+ Text="◢",TextColor3=COL.sub,TextSize=16,Font=Enum.Font.GothamBold,
+ TextXAlignment=Enum.TextXAlignment.Right,TextYAlignment=Enum.TextYAlignment.Bottom,
+ ZIndex=6
+},resizeHandle)
+local resizing=false
+local resizeStart,startSize
+local resizeConn1,resizeConn2
+local minW,maxW=380,1000
+local minH,maxH=280,800
+local function resizeApply(dx,dy)
+ local w=math.clamp(startSize.X.Offset+dx,minW,maxW)
+ local h=math.clamp(startSize.Y.Offset+dy,minH,maxH)
+ win.Size=UDim2.fromOffset(w,h)
+ local sbH=math.max(60,h-104)
+ local ctW=math.max(80,w-150-48)
+ sidebar.Size=UDim2.fromOffset(150,sbH)
+ content.Size=UDim2.fromOffset(ctW,sbH)
+end
+resizeHandle.InputBegan:Connect(function(input)
+ if input.UserInputType~=Enum.UserInputType.MouseButton1
+    and input.UserInputType~=Enum.UserInputType.Touch then return end
+ resizing=true
+ resizeStart=input.Position
+ startSize=win.Size
+ if resizeConn1 then resizeConn1:Disconnect() end
+ if resizeConn2 then resizeConn2:Disconnect() end
+ if input.UserInputType==Enum.UserInputType.Touch then
+  resizeConn1=U.TouchMoved:Connect(function(t)
+   if not resizing then return end
+   local d=(t.Position-resizeStart)/math.max(ActiveGlobalScale,0.05)
+   resizeApply(d.X,d.Y)
+  end)
+  resizeConn2=U.TouchEnded:Connect(function() resizing=false end)
+ else
+  resizeConn1=U.InputChanged:Connect(function(inp)
+   if not resizing then return end
+   if inp.UserInputType~=Enum.UserInputType.MouseMovement then return end
+   local d=(inp.Position-resizeStart)/math.max(ActiveGlobalScale,0.05)
+   resizeApply(d.X,d.Y)
+  end)
+  resizeConn2=U.InputEnded:Connect(function(inp)
+   if inp.UserInputType==Enum.UserInputType.MouseButton1 then resizing=false end
+  end)
+ end
+end)
+
+-- ============================================================
+-- NAV / PAGES
+-- ============================================================
 local NAV={
  {id="engine",label="Engine"},
  {id="visual",label="Visual"},
@@ -2022,9 +1987,7 @@ for i,item in ipairs(NAV) do
   BackgroundTransparency=1,Text=item.label,TextColor3=COL.text,
   TextSize=12,Font=Enum.Font.GothamMedium,TextXAlignment=Enum.TextXAlignment.Left
  },btn)
- btn.MouseButton1Click:Connect(function()
-  selectPage(item.id)
- end)
+ btn.MouseButton1Click:Connect(function() selectPage(item.id) end)
  navButtons[#navButtons+1]={id=item.id,btn=btn,label=lbl}
 end
 
@@ -2040,7 +2003,7 @@ for _,item in ipairs(NAV) do
 end
 
 -- ============================================================
--- UI COMPONENT BUILDERS
+-- COMPONENT BUILDERS
 -- ============================================================
 local UI_Toggles={}
 local UI_Dropdowns={}
@@ -2085,8 +2048,7 @@ local function addToggle(pc,key,text,order,get,set,cb)
  AddBounce(row)
  row.MouseButton1Click:Connect(function()
   local nv=not get()
-  set(nv)
-  paint()
+  set(nv) paint()
   PlayUISound(UI_SOUND_IDS.Toggle,0.4)
   if cb then cb(nv) end
  end)
@@ -2191,8 +2153,7 @@ local function addDropdown(pc,key,text,order,options,get,set,fmt,onChange)
  row.MouseButton1Click:Connect(function()
   PlayUISound(UI_SOUND_IDS.Control,0.35)
   openDropdown(row,options,get(),fmt,function(opt)
-   set(opt)
-   paint()
+   set(opt) paint()
    if onChange then onChange(opt) end
   end)
  end)
@@ -2396,7 +2357,11 @@ addToggle(pcInterface,"CompactMode","Compact Mode",9,
  function() return CFG.CompactMode end,
  function(v)
   CFG.CompactMode=v
-  win.Size=CFG.CompactMode and UDim2.fromOffset(520,400) or UDim2.fromOffset(WIN_W,WIN_H)
+  local w=CFG.CompactMode and 520 or WIN_W
+  local h=CFG.CompactMode and 400 or WIN_H
+  win.Size=UDim2.fromOffset(w,h)
+  sidebar.Size=UDim2.fromOffset(150,math.max(60,h-104))
+  content.Size=UDim2.fromOffset(math.max(80,w-150-48),math.max(60,h-104))
  end)
 addButton(pcInterface,"Refresh Arrow Layers",10,COL.togOff,function()
  renderHintLayers(true) showToast("Arrows refreshed","info",1)
@@ -2434,7 +2399,6 @@ addButton(pcPGN,"Export All Archived Games",3,Color3.fromRGB(31,44,55),function(
  showToast("Multi PGN exported"..(copied and " (clipboard)" or ""),"success",2)
 end)
 
--- search filter
 local allRows={}
 for _,pc in pairs(pageContainers) do
  for _,child in ipairs(pc:GetChildren()) do
@@ -2457,7 +2421,7 @@ searchBox:GetPropertyChangedSignal("Text"):Connect(function()
 end)
 
 -- ============================================================
--- FLOAT BUTTON + PLAY BUTTON
+-- FLOAT + PLAY BUTTONS (drag-enabled v10.2)
 -- ============================================================
 local floatBtn=mk("TextButton",{
  Size=UDim2.fromOffset(72,42),Position=UDim2.fromOffset(16,16),
@@ -2466,7 +2430,12 @@ local floatBtn=mk("TextButton",{
  Visible=true,AutoButtonColor=false
 },gui)
 corner(floatBtn,10) stroke(floatBtn,COL.accent,1,0.3) AddBounce(floatBtn)
+MakeDraggable(floatBtn,floatBtn)
 floatBtn.MouseButton1Click:Connect(function()
+ if floatBtn:GetAttribute("MBOT_Dragged") then
+  floatBtn:SetAttribute("MBOT_Dragged",false)
+  return
+ end
  PlayUISound(UI_SOUND_IDS.Navigation)
  win.Visible=true
  floatBtn.Visible=false
@@ -2482,7 +2451,12 @@ local playBtn=mk("TextButton",{
 corner(playBtn,10)
 mk("UIGradient",{Color=ColorSequence.new(COL.accentD,COL.accent),Rotation=90},playBtn)
 AddBounce(playBtn)
+MakeDraggable(playBtn,playBtn)
 playBtn.MouseButton1Click:Connect(function()
+ if playBtn:GetAttribute("MBOT_Dragged") then
+  playBtn:SetAttribute("MBOT_Dragged",false)
+  return
+ end
  local s=S.session
  if not s or s.over or not checkMyTurn(s) then showToast("Not your turn","warn",1.5) return end
  local u=(CFG.Mode=="Grandmaster" and S.gmUci) or S.bestUci
@@ -2493,18 +2467,18 @@ playBtn.MouseButton1Click:Connect(function()
 end)
 
 -- ============================================================
--- INFO PANEL
+-- INFO PANEL (RichText v10.2)
 -- ============================================================
-local infoGui=mk("ScreenGui",{Name="MBOT_INFO_V101",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=99},pg)
+local infoGui=mk("ScreenGui",{Name="MBOT_INFO_V102",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=99},pg)
 local info=mk("Frame",{
- Size=UDim2.fromOffset(320,300),Position=UDim2.fromOffset(16,470),
+ Size=UDim2.fromOffset(340,320),Position=UDim2.fromOffset(16,470),
  BackgroundColor3=COL.bg,BorderSizePixel=0,Active=true
 },infoGui)
 corner(info,10) stroke(info,COL.stroke,1,0.3)
 local infoGrad=mk("UIGradient",{Rotation=90,Color=ColorSequence.new(COL.gradTop,COL.gradBot)},info)
 
 local evalTrack=mk("Frame",{
- Size=UDim2.fromOffset(8,280),Position=UDim2.fromOffset(8,10),
+ Size=UDim2.fromOffset(8,300),Position=UDim2.fromOffset(8,10),
  BackgroundColor3=Color3.fromRGB(36,36,40),BorderSizePixel=0,ClipsDescendants=true
 },info)
 corner(evalTrack,5)
@@ -2515,7 +2489,7 @@ local evalFill=mk("Frame",{
 corner(evalFill,5)
 
 local graphFrame=mk("Frame",{
- Size=UDim2.fromOffset(0,50),Position=UDim2.fromOffset(24,244),
+ Size=UDim2.fromOffset(0,50),Position=UDim2.fromOffset(24,264),
  BackgroundColor3=Color3.fromRGB(24,28,38),BorderSizePixel=0,Visible=CFG.ShowEvalGraph
 },info)
 corner(graphFrame,6) stroke(graphFrame,COL.stroke,1,0.5)
@@ -2532,7 +2506,7 @@ local infoLbl=mk("TextLabel",{
  Size=UDim2.new(1,-36,1,-16),Position=UDim2.fromOffset(24,8),
  BackgroundTransparency=1,Text="",TextColor3=COL.text,TextSize=10,
  Font=Enum.Font.GothamMedium,TextXAlignment=Enum.TextXAlignment.Left,
- TextYAlignment=Enum.TextYAlignment.Top,TextWrapped=true
+ TextYAlignment=Enum.TextYAlignment.Top,TextWrapped=true,RichText=true
 },info)
 
 MakeDraggable(info,info)
@@ -2541,10 +2515,10 @@ local viewportConn,cameraConn
 local function refreshScale()
  local cam=workspace.CurrentCamera
  local vp=cam and cam.ViewportSize or Vector2.new(1280,720)
- local infoHeight=300
+ local infoHeight=320
  if vp.X>=700 then
-  local infoX=math.floor(16+WIN_W+12)
-  info.Position=UDim2.fromOffset(math.min(infoX,math.max(8,vp.X-340)),16)
+  local winRight=win.AbsolutePosition.X+win.AbsoluteSize.X+12
+  info.Position=UDim2.fromOffset(math.clamp(winRight,8,vp.X-360),16)
  else
   info.Position=UDim2.new(0,8,1,-math.floor(infoHeight+8))
  end
@@ -2567,16 +2541,7 @@ local serviceConnections={}
 serviceConnections[#serviceConnections+1]=U.InputBegan:Connect(function(input,gp)
  if CFG.PersistArrows and (input.UserInputType==Enum.UserInputType.Touch
     or input.UserInputType==Enum.UserInputType.MouseButton1) then
-  task.delay(0.05,function()
-   if CFG.Hint and S.isMyTurn and S.fen and (S.bestUci or S.gmUci) then
-    pcall(renderHintLayers,true)
-   end
-  end)
-  task.delay(0.18,function()
-   if CFG.Hint and S.isMyTurn and S.fen and (S.bestUci or S.gmUci) then
-    pcall(renderHintLayers,true)
-   end
-  end)
+  S.arrowDirtyUntil=os.clock()+0.30
  end
  if gp or not CFG.HotkeyEnabled then return end
  if input.KeyCode==Enum.KeyCode.RightControl then
@@ -2613,8 +2578,24 @@ serviceConnections[#serviceConnections+1]=U.InputBegan:Connect(function(input,gp
 end)
 
 -- ============================================================
--- INFO UPDATE
+-- INFO UPDATE (RichText)
 -- ============================================================
+local function hexColor(c)
+ return string.format("#%02x%02x%02x",
+  math.floor((c.R or 0)*255+0.5),
+  math.floor((c.G or 0)*255+0.5),
+  math.floor((c.B or 0)*255+0.5))
+end
+
+local function infoRow(label,value,valueColor)
+ return string.format('<font color="%s">%s</font>  <font color="%s"><b>%s</b></font>',
+  hexColor(COL.sub),label,hexColor(valueColor or COL.text),value)
+end
+
+local function infoSep()
+ return '<font color="'..hexColor(COL.stroke)..'">──────────────────────</font>'
+end
+
 local function updateInfo()
  local remain=remainMs(S.session)
  local prof=getProfile(CFG.EnemyRating)
@@ -2626,9 +2607,9 @@ local function updateInfo()
  elseif CFG.AutoPlay then statusTxt="AUTO PLAY READY"
  else statusTxt="READY" end
  local bestText="—"
- if S.bestUci then bestText=(S.bestSan or S.bestUci).."  ["..S.bestUci.."]  "..evalText(S.bestResult) end
+ if S.bestUci then bestText=(S.bestSan or S.bestUci).." ["..S.bestUci.."]  "..evalText(S.bestResult) end
  local gmText="—"
- if S.gmUci then gmText=(toSan(S.fen,S.gmUci) or S.gmUci).."  ["..S.gmUci.."]" end
+ if S.gmUci then gmText=(toSan(S.fen,S.gmUci) or S.gmUci).." ["..S.gmUci.."]" end
  local gmGapText=S.gmGap and string.format("%.1fcp",S.gmGap) or "—"
  local positionFeatures=evaluateStrategicFen(S.fen)
  local phaseText=positionFeatures and positionFeatures.phase or "—"
@@ -2637,18 +2618,18 @@ local function updateInfo()
   local item=S.pvCandidates[i]
   pvParts[#pvParts+1]=(item.san or item.uci).." "..string.format("%+.1f",(item.score or 0)/100)
  end
- local pvText=#pvParts>0 and table.concat(pvParts,"  ·  ") or "—"
+ local pvText=#pvParts>0 and table.concat(pvParts," · ") or "—"
  local nodes=(S.bestResult and tonumber(S.bestResult.nodes)) and tostring(S.bestResult.nodes) or "—"
  local engineTime=(S.bestResult and tonumber(S.bestResult.time)) and tostring(S.bestResult.time) or string.format("%.2fs",S.lastAnalysisSeconds or 0)
- local positionText=tostring(S.legalMoveCount or 0).." legal moves"
- if S.legalMoveCount==1 then positionText="FORCED MOVE · 1 legal move"
+ local positionText=tostring(S.legalMoveCount or 0).." legal"
+ if S.legalMoveCount==1 then positionText="FORCED · 1 legal"
  elseif S.bestResult and S.bestResult.mate and S.bestResult.mate>0 then
-  positionText="FORCED MATE · +M"..tostring(S.bestResult.mate)
+  positionText="FORCED MATE +M"..tostring(S.bestResult.mate)
  elseif S.bestResult and S.bestResult.mate and S.bestResult.mate<0 then
-  positionText="MATE THREAT · -M"..tostring(math.abs(S.bestResult.mate))
+  positionText="MATE THREAT -M"..tostring(math.abs(S.bestResult.mate))
  end
  local lastText=S.lastPlayedSan or "—"
- if type(lastText)=="string" and lastText:find("x",1,true) then lastText=lastText.."  ·  CAPTURE" end
+ if type(lastText)=="string" and lastText:find("x",1,true) then lastText=lastText.." · CAP" end
  local materialStr="—"
  if CFG.PieceDisplay then
   local mw,mb,md
@@ -2658,46 +2639,83 @@ local function updateInfo()
   else
    mw,mb,md=S.materialWhite or 0,S.materialBlack or 0,S.materialDiff or 0
   end
-  materialStr=string.format("W%d / B%d  ·  diff %+d",mw,mb,md)
+  materialStr=string.format("W%d/B%d %+d",mw,mb,md)
  end
  local qualityStr="—"
  if CFG.MoveQuality and S.lastOppMoveQuality then
-  qualityStr=string.format("%s → %s  (%+dcp)",
+  qualityStr=string.format("%s → %s (%+dcp)",
    tostring(S.lastOppMoveQualitySan or "?"),
    tostring(S.lastOppMoveQuality),
    tonumber(S.lastOppMoveDelta) or 0)
  end
- local lines={
-  "●  "..statusTxt.."  ·  "..CFG.Mode.."  ·  ELO "..tostring(CFG.EnemyRating),
-  "ENGINE BEST   "..bestText,
-  "GM PICK   "..gmText.."  ·  GAP "..gmGapText,
-  "GM PLAN   "..tostring(S.gmExplanation or "—"),
-  "ALTERNATIVES   "..pvText,
-  "ENGINE   d"..tostring(S.bestDepth).."  ·  nodes "..nodes.."  ·  "..engineTime,
-  "POSITION   "..positionText.."  ·  "..phaseText,
-  "MATERIAL   "..materialStr,
-  "LAST OPP   "..qualityStr,
-  "BOOK   "..tostring(S.openingName).."     ·     LAST   "..lastText,
-  "CLOCK   "..string.format("%.1fs",remain/1000).."     ·     ACC   "..tostring(prof.acc).."%"
- }
+ local statusColor=S.thinking and COL.accent
+  or (S.isMyTurn and COL.good or COL.sub)
+ local lastColor=COL.text
+ if S.lastOppMoveQualityColor=="good" then lastColor=COL.good
+ elseif S.lastOppMoveQualityColor=="bad" then lastColor=COL.bad
+ elseif S.lastOppMoveQualityColor=="warn" then lastColor=Color3.fromRGB(255,200,90)
+ elseif S.lastOppMoveQualityColor=="accent" then lastColor=COL.accent end
+
+ local rows={}
+ table.insert(rows,string.format(
+  '<font color="%s"><b>● %s</b></font>   <font color="%s">%s · ELO %d</font>',
+  hexColor(statusColor),statusTxt,hexColor(COL.sub),CFG.Mode,CFG.EnemyRating))
+ table.insert(rows,infoSep())
+ table.insert(rows,infoRow("BEST",bestText,COL.accent))
+ table.insert(rows,infoRow("GM",gmText,COL.good)
+  ..'   <font color="'..hexColor(COL.sub)..'">GAP</font> '
+  ..'<font color="'..hexColor(COL.sub)..'"><b>'..gmGapText..'</b></font>')
+ table.insert(rows,'<font color="'..hexColor(COL.sub)..'">PLAN</font>  '
+  ..'<font color="'..hexColor(COL.text)..'">'..tostring(S.gmExplanation or "—")..'</font>')
+ table.insert(rows,infoSep())
+ table.insert(rows,infoRow("ALT",pvText,COL.text))
+ table.insert(rows,string.format(
+  '<font color="%s">ENGINE</font> <font color="%s"><b>d%s</b></font> '
+  ..'<font color="%s">· %s nodes · %s</font>',
+  hexColor(COL.sub),hexColor(COL.accent),tostring(S.bestDepth),
+  hexColor(COL.text),nodes,engineTime))
+ table.insert(rows,infoRow("POS",positionText.." · "..phaseText,COL.text))
+ table.insert(rows,infoSep())
+ table.insert(rows,infoRow("MAT",materialStr,COL.text))
+ table.insert(rows,infoRow("OPP",qualityStr,lastColor))
+ table.insert(rows,infoSep())
+ table.insert(rows,string.format(
+  '<font color="%s">BOOK</font> <font color="%s"><b>%s</b></font>   '
+  ..'<font color="%s">LAST</font> <font color="%s"><b>%s</b></font>',
+  hexColor(COL.sub),hexColor(COL.accent),tostring(S.openingName),
+  hexColor(COL.sub),hexColor(COL.text),lastText))
+ table.insert(rows,string.format(
+  '<font color="%s">CLOCK</font> <font color="%s"><b>%.1fs</b></font>   '
+  ..'<font color="%s">ACC</font> <font color="%s"><b>%d%%</b></font>',
+  hexColor(COL.sub),hexColor(COL.text),remain/1000,
+  hexColor(COL.sub),hexColor(COL.accent),prof.acc))
  if CFG.ShowMoveHistory and S.session then
   local sans=S.session.sans or {}
   local hist={}
   for i=math.max(1,#sans-5),#sans do hist[#hist+1]=tostring(sans[i]) end
-  if #hist>0 then lines[#lines+1]="RECENT   "..table.concat(hist,"  ") end
+  if #hist>0 then
+   table.insert(rows,infoSep())
+   table.insert(rows,'<font color="'..hexColor(COL.sub)..'">RECENT</font>  '
+    ..'<font color="'..hexColor(COL.text)..'">'..table.concat(hist," ")..'</font>')
+  end
  end
  if #S.evalHistory>1 then
   local trend={}
   for i=math.max(1,#S.evalHistory-4),#S.evalHistory do
    trend[#trend+1]=string.format("%+.1f",(S.evalHistory[i].score or 0)/100)
   end
-  lines[#lines+1]="EVAL LOG   "..table.concat(trend,"  →  ")
+  table.insert(rows,'<font color="'..hexColor(COL.sub)..'">EVAL</font>  '
+   ..'<font color="'..hexColor(COL.text)..'">'..table.concat(trend," → ")..'</font>')
  end
  if CFG.ShowEvalGraph and #S.evalGraphData>0 then
   local last=S.evalGraphData[#S.evalGraphData]
-  lines[#lines+1]=string.format("GRAPH   %.1f%%  ·  %+.1f cp",last.winPct or 50,(last.cp or 0)/100)
+  table.insert(rows,string.format(
+   '<font color="%s">GRAPH</font> <font color="%s"><b>%.1f%%</b></font> '
+   ..'<font color="%s">· %+.1f cp</font>',
+   hexColor(COL.sub),hexColor(COL.text),last.winPct or 50,
+   hexColor(COL.sub),(last.cp or 0)/100))
  end
- infoLbl.Text=table.concat(lines,"\n")
+ infoLbl.Text=table.concat(rows,"\n")
  statusDot.BackgroundColor3=S.thinking and COL.accent or (S.isMyTurn and COL.good or COL.sub)
  playBtn.Visible=CFG.ShowPlayBtn
  playBtn.Text=CFG.Mode=="Grandmaster" and "Play GM Pick" or "Play Best"
@@ -2735,17 +2753,26 @@ local function updateInfo()
 end
 
 -- ============================================================
--- MAIN LOOP
+-- MAIN LOOP (flicker fix v10.2)
 -- ============================================================
 local lastInfoRefresh=0
-local lastVisualRefresh=0
 local lastAutoAction=0
 local lastHookCheck=0
-local lastForceRender=0
+local lastRenderSet=0
+
+local function tryRender(force)
+ local now=os.clock()
+ local gap=force and 0.16 or 0.28
+ if now-lastRenderSet<gap then return end
+ if not CFG.Hint or not S.isMyTurn or not S.fen then return end
+ if not (S.bestUci or S.gmUci) then return end
+ local did=renderHintLayers(force)
+ if did then lastRenderSet=now end
+end
 
 task.spawn(function()
  while gui.Parent do
-  task.wait(0.14)
+  task.wait(0.11)
   local now=os.clock()
   if now-lastHookCheck>=2 then lastHookCheck=now pcall(hookSearch) end
   pcall(readState)
@@ -2753,17 +2780,11 @@ task.spawn(function()
   pcall(processPending)
   if now-lastAutoAction>=1 then lastAutoAction=now pcall(checkAutoActions) end
   if now-lastInfoRefresh>=0.5 then lastInfoRefresh=now pcall(updateInfo) end
-  local visualInterval=(U.TouchEnabled and not U.KeyboardEnabled) and 0.28 or 0.20
-  if CFG.PersistArrows and now-lastVisualRefresh>=visualInterval then
-   lastVisualRefresh=now
-   if CFG.Hint and S.isMyTurn and S.fen and (S.bestUci or S.gmUci) then
-    pcall(renderHintLayers,false)
-   end
-  end
-  if CFG.PersistArrows and now-lastForceRender>=1.0 then
-   lastForceRender=now
-   if CFG.Hint and S.isMyTurn and S.fen and (S.bestUci or S.gmUci) then
-    pcall(renderHintLayers,true)
+  if CFG.PersistArrows then
+   if now<(S.arrowDirtyUntil or 0) then
+    tryRender(true)
+   else
+    tryRender(false)
    end
   end
  end
@@ -2778,7 +2799,9 @@ local function cleanup()
  cleaned=true
  if viewportConn then pcall(function() viewportConn:Disconnect() end) end
  if cameraConn then pcall(function() cameraConn:Disconnect() end) end
- viewportConn=nil cameraConn=nil
+ if resizeConn1 then pcall(function() resizeConn1:Disconnect() end) end
+ if resizeConn2 then pcall(function() resizeConn2:Disconnect() end) end
+ viewportConn=nil cameraConn=nil resizeConn1=nil resizeConn2=nil
  for _,conn in ipairs(serviceConnections or {}) do pcall(function() conn:Disconnect() end) end
  table.clear(serviceConnections)
  closeDropdown()
@@ -2802,4 +2825,4 @@ selectPage("engine")
 win.Visible=true
 floatBtn.Visible=false
 AcquireUIBlur()
-print("MBOT CHESS v10.1 aktif — full file, ZyronX UI + v9.1 logic")
+print("MBOT CHESS v10.2 aktif — resize + rich info + drag + flicker fix")
