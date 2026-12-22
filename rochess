@@ -1,26 +1,26 @@
 -- ============================================================
--- MBOT CHESS v9.1
--- Dual Analysis Modes + Grandmaster Strategy + Persistent Layers
--- v9.1: piece material display, opponent move quality, PGN export.
+-- MBOT CHESS v10.1 — FULL
+-- Engine: v9.1 (material, quality, PGN, GM, auto actions)
+-- UI: ZyronX-style (sidebar, search, bounce, blur, sounds)
 -- ============================================================
 local P=game:GetService("Players")
 local RS=game:GetService("ReplicatedStorage")
 local U=game:GetService("UserInputService")
 local T=game:GetService("TweenService")
+local Lighting=game:GetService("Lighting")
+local SoundService=game:GetService("SoundService")
 local pl=P.LocalPlayer
 
--- ============================================================
--- CLEANUP PREVIOUS VERSIONS
--- ============================================================
 pcall(function()
  if getgenv().__MBOT_CHESS_CLEANUP then getgenv().__MBOT_CHESS_CLEANUP() end
 end)
 for _,nm in ipairs({
  "MBOT_CHESS_V2","MBOT_CHESS_V3","MBOT_CHESS_V4","MBOT_CHESS_V5",
  "MBOT_CHESS_V6","MBOT_CHESS_V7","MBOT_CHESS_V8","MBOT_CHESS_V9",
- "MBOT_CHESS_V91","MBOT_INFO_V2","MBOT_INFO_V3","MBOT_INFO_V4","MBOT_INFO_V5",
+ "MBOT_CHESS_V91","MBOT_CHESS_V10","MBOT_CHESS_V101",
+ "MBOT_INFO_V2","MBOT_INFO_V3","MBOT_INFO_V4","MBOT_INFO_V5",
  "MBOT_INFO_V6","MBOT_INFO_V7","MBOT_INFO_V8","MBOT_INFO_V9","MBOT_INFO_V91",
- "MBOT_DROPDOWN","MBOT_TOAST","MBOT_GRAPH"
+ "MBOT_INFO_V10","MBOT_INFO_V101","MBOT_DROPDOWN","MBOT_TOAST","MBOT_GRAPH"
 }) do
  local pg0=pl:FindFirstChild("PlayerGui")
  if pg0 then
@@ -33,49 +33,23 @@ end
 -- CONFIG
 -- ============================================================
 local CFG={
- AutoPlay=false,
- Mode="Engine",
- GMProfile="Universal GM",
- AutoPauseOnError=true,
- Hint=true,
- EvalBar=true,
- ShowInfo=true,
- ShowPlayBtn=true,
- LastMoveHL=true,
- EnemyRating=1800,
- Accuracy=0,
- ThinkMode=0,
- OpeningName="Random",
- MinDelay=0.5,
- MaxDelay=4.0,
- MultiHint=true,
- MaxHintHistory=5,
- PersistArrows=true,
- MultiPV=true,
- PVCount=4,
- ShowMoveHistory=true,
- ShowEvalGraph=true,
- ShowClock=true,
- AutoResign=false,
- AutoResignThreshold=-800,
- AutoDrawOffer=false,
- AutoDrawThreshold=10,
- SoundAlerts=false,
- HotkeyEnabled=true,
- CompactMode=false,
- Theme="Midnight",
- PieceDisplay=true,
- MoveQuality=true,
+ AutoPlay=false, Mode="Engine", GMProfile="Universal GM",
+ AutoPauseOnError=true, Hint=true, EvalBar=true, ShowInfo=true,
+ ShowPlayBtn=true, LastMoveHL=true, EnemyRating=1800, Accuracy=0,
+ ThinkMode=0, OpeningName="Random", MinDelay=0.5, MaxDelay=4.0,
+ MultiHint=true, MaxHintHistory=5, PersistArrows=true, MultiPV=true,
+ PVCount=4, ShowMoveHistory=true, ShowEvalGraph=true, ShowClock=true,
+ AutoResign=false, AutoResignThreshold=-800, AutoDrawOffer=false,
+ AutoDrawThreshold=10, SoundAlerts=false, HotkeyEnabled=true,
+ CompactMode=false, Theme="Midnight", PieceDisplay=true, MoveQuality=true,
+ UISounds=true, BlurEnabled=true,
 }
 
 local ELO_OPTS={800,1000,1200,1400,1600,1800,2000,2200,2400,2600,2800,3000}
 local ACC_OPTS={0,50,60,70,80,85,90,95,100}
 local THINK_OPTS={0,1.0,1.5,2.5,4.0,6.0}
 local MODE_OPTS={"Engine","Grandmaster"}
-local GM_PROFILES={
- "Universal GM","Positional Master","Tactical Genius",
- "Attacking GM","Defensive Master","Endgame Virtuoso","Creative Genius"
-}
+local GM_PROFILES={"Universal GM","Positional Master","Tactical Genius","Attacking GM","Defensive Master","Endgame Virtuoso","Creative Genius"}
 local THEME_OPTS={"Midnight","Carbon","Forest","Royal","Ember"}
 
 local OPENINGS={
@@ -98,55 +72,12 @@ local OPENINGS={
  {name="English (Black)",color="black",moves={"c2c4"}}
 }
 
--- ============================================================
--- THEMES
--- ============================================================
 local THEMES={
- Midnight={
-  bg=Color3.fromRGB(11,15,24), card=Color3.fromRGB(20,27,40),
-  stroke=Color3.fromRGB(44,57,78), accent=Color3.fromRGB(92,198,255),
-  accentD=Color3.fromRGB(48,125,210), text=Color3.fromRGB(235,243,252),
-  sub=Color3.fromRGB(145,163,185), togOff=Color3.fromRGB(31,41,57),
-  bad=Color3.fromRGB(255,104,122), good=Color3.fromRGB(92,224,169),
-  ddBG=Color3.fromRGB(17,24,36), ddHover=Color3.fromRGB(35,49,68),
-  gradTop=Color3.fromRGB(26,26,30), gradBot=Color3.fromRGB(16,16,18)
- },
- Carbon={
-  bg=Color3.fromRGB(18,18,20), card=Color3.fromRGB(28,28,32),
-  stroke=Color3.fromRGB(52,52,58), accent=Color3.fromRGB(220,220,225),
-  accentD=Color3.fromRGB(120,120,128), text=Color3.fromRGB(240,240,245),
-  sub=Color3.fromRGB(160,160,170), togOff=Color3.fromRGB(40,40,46),
-  bad=Color3.fromRGB(255,110,110), good=Color3.fromRGB(130,220,150),
-  ddBG=Color3.fromRGB(24,24,28), ddHover=Color3.fromRGB(44,44,52),
-  gradTop=Color3.fromRGB(30,30,34), gradBot=Color3.fromRGB(18,18,22)
- },
- Forest={
-  bg=Color3.fromRGB(14,22,18), card=Color3.fromRGB(22,34,26),
-  stroke=Color3.fromRGB(44,68,52), accent=Color3.fromRGB(120,220,140),
-  accentD=Color3.fromRGB(60,150,80), text=Color3.fromRGB(232,245,235),
-  sub=Color3.fromRGB(140,170,148), togOff=Color3.fromRGB(34,52,38),
-  bad=Color3.fromRGB(255,120,110), good=Color3.fromRGB(140,230,150),
-  ddBG=Color3.fromRGB(18,28,22), ddHover=Color3.fromRGB(40,60,44),
-  gradTop=Color3.fromRGB(28,38,30), gradBot=Color3.fromRGB(16,24,18)
- },
- Royal={
-  bg=Color3.fromRGB(20,14,30), card=Color3.fromRGB(32,24,46),
-  stroke=Color3.fromRGB(64,52,90), accent=Color3.fromRGB(190,140,255),
-  accentD=Color3.fromRGB(110,70,200), text=Color3.fromRGB(240,235,255),
-  sub=Color3.fromRGB(170,155,200), togOff=Color3.fromRGB(44,36,64),
-  bad=Color3.fromRGB(255,110,140), good=Color3.fromRGB(160,230,200),
-  ddBG=Color3.fromRGB(26,20,40), ddHover=Color3.fromRGB(52,42,74),
-  gradTop=Color3.fromRGB(30,24,40), gradBot=Color3.fromRGB(18,14,26)
- },
- Ember={
-  bg=Color3.fromRGB(24,16,12), card=Color3.fromRGB(38,26,20),
-  stroke=Color3.fromRGB(74,52,40), accent=Color3.fromRGB(255,160,80),
-  accentD=Color3.fromRGB(200,90,40), text=Color3.fromRGB(255,240,230),
-  sub=Color3.fromRGB(190,160,140), togOff=Color3.fromRGB(52,38,30),
-  bad=Color3.fromRGB(255,100,100), good=Color3.fromRGB(140,220,180),
-  ddBG=Color3.fromRGB(28,20,14), ddHover=Color3.fromRGB(60,44,32),
-  gradTop=Color3.fromRGB(38,26,20), gradBot=Color3.fromRGB(22,16,12)
- }
+ Midnight={bg=Color3.fromRGB(11,15,24),card=Color3.fromRGB(20,27,40),stroke=Color3.fromRGB(44,57,78),accent=Color3.fromRGB(92,198,255),accentD=Color3.fromRGB(48,125,210),text=Color3.fromRGB(235,243,252),sub=Color3.fromRGB(145,163,185),togOff=Color3.fromRGB(31,41,57),bad=Color3.fromRGB(255,104,122),good=Color3.fromRGB(92,224,169),ddBG=Color3.fromRGB(17,24,36),ddHover=Color3.fromRGB(35,49,68),gradTop=Color3.fromRGB(26,26,30),gradBot=Color3.fromRGB(16,16,18)},
+ Carbon={bg=Color3.fromRGB(18,18,20),card=Color3.fromRGB(28,28,32),stroke=Color3.fromRGB(52,52,58),accent=Color3.fromRGB(220,220,225),accentD=Color3.fromRGB(120,120,128),text=Color3.fromRGB(240,240,245),sub=Color3.fromRGB(160,160,170),togOff=Color3.fromRGB(40,40,46),bad=Color3.fromRGB(255,110,110),good=Color3.fromRGB(130,220,150),ddBG=Color3.fromRGB(24,24,28),ddHover=Color3.fromRGB(44,44,52),gradTop=Color3.fromRGB(30,30,34),gradBot=Color3.fromRGB(18,18,22)},
+ Forest={bg=Color3.fromRGB(14,22,18),card=Color3.fromRGB(22,34,26),stroke=Color3.fromRGB(44,68,52),accent=Color3.fromRGB(120,220,140),accentD=Color3.fromRGB(60,150,80),text=Color3.fromRGB(232,245,235),sub=Color3.fromRGB(140,170,148),togOff=Color3.fromRGB(34,52,38),bad=Color3.fromRGB(255,120,110),good=Color3.fromRGB(140,230,150),ddBG=Color3.fromRGB(18,28,22),ddHover=Color3.fromRGB(40,60,44),gradTop=Color3.fromRGB(28,38,30),gradBot=Color3.fromRGB(16,24,18)},
+ Royal={bg=Color3.fromRGB(20,14,30),card=Color3.fromRGB(32,24,46),stroke=Color3.fromRGB(64,52,90),accent=Color3.fromRGB(190,140,255),accentD=Color3.fromRGB(110,70,200),text=Color3.fromRGB(240,235,255),sub=Color3.fromRGB(170,155,200),togOff=Color3.fromRGB(44,36,64),bad=Color3.fromRGB(255,110,140),good=Color3.fromRGB(160,230,200),ddBG=Color3.fromRGB(26,20,40),ddHover=Color3.fromRGB(52,42,74),gradTop=Color3.fromRGB(30,24,40),gradBot=Color3.fromRGB(18,14,26)},
+ Ember={bg=Color3.fromRGB(24,16,12),card=Color3.fromRGB(38,26,20),stroke=Color3.fromRGB(74,52,40),accent=Color3.fromRGB(255,160,80),accentD=Color3.fromRGB(200,90,40),text=Color3.fromRGB(255,240,230),sub=Color3.fromRGB(190,160,140),togOff=Color3.fromRGB(52,38,30),bad=Color3.fromRGB(255,100,100),good=Color3.fromRGB(140,220,180),ddBG=Color3.fromRGB(28,20,14),ddHover=Color3.fromRGB(60,44,32),gradTop=Color3.fromRGB(38,26,20),gradBot=Color3.fromRGB(22,16,12)},
 }
 local COL=THEMES.Midnight
 
@@ -188,22 +119,16 @@ local App,Bot,Vortex,Eng
 
 local function gcFindAll()
  local res={}
- local ok=pcall(function()
+ pcall(function()
   if type(getgc)~="function" then return end
   for _,v in ipairs(getgc(true)) do
    if type(v)=="table" then
     if not res.App and type(rawget(v,"commitMove"))=="function"
-       and type(rawget(v,"startBotGame"))=="function" then
-     res.App=v
-    end
+       and type(rawget(v,"startBotGame"))=="function" then res.App=v end
     if not res.Bot and type(rawget(v,"analyse"))=="function"
-       and type(rawget(v,"bookMove"))=="function" then
-     res.Bot=v
-    end
+       and type(rawget(v,"bookMove"))=="function" then res.Bot=v end
     if not res.Eng and type(rawget(v,"algToIndex64"))=="function"
-       and rawget(v,"START_FEN")~=nil then
-     res.Eng=v
-    end
+       and rawget(v,"START_FEN")~=nil then res.Eng=v end
     if res.App and res.Bot and res.Eng then break end
    end
   end
@@ -228,12 +153,12 @@ local function discoverModules()
 end
 
 if not discoverModules() then
- warn("MBOT CHESS v9.1: modul game tidak ditemukan.")
+ warn("MBOT CHESS v10.1: modul game tidak ditemukan.")
  return
 end
 
 -- ============================================================
--- INDEX / SCORE SIGN DETECTION
+-- INDEX / SIGN DETECTION
 -- ============================================================
 local ENG_ZERO_BASED=nil
 local function detectEngIndexBase()
@@ -360,7 +285,7 @@ local function fenSquareIndex(a)
 end
 
 -- ============================================================
--- FEN PARSER (5-field fallback)
+-- FEN PARSER
 -- ============================================================
 local function parseFenBoard(fen)
  if type(fen)~="string" then return nil end
@@ -398,7 +323,7 @@ local function parseFenBoard(fen)
 end
 
 -- ============================================================
--- v9.1: MATERIAL / QUALITY / PGN HELPERS
+-- MATERIAL / QUALITY / PGN HELPERS
 -- ============================================================
 local PIECE_VAL={P=1,N=3,B=3,R=5,Q=9,K=0}
 
@@ -469,7 +394,7 @@ local function exportPGNForSession(s)
   end
  end
  local pgn=string.format(
-  '[Event "MBOT CHESS v9.1"]\n[Site "Roblox"]\n[Date "%s"]\n[Round "1"]\n[White "%s"]\n[Black "%s"]\n[Result "%s"]\n\n%s %s',
+  '[Event "MBOT CHESS v10.1"]\n[Site "Roblox"]\n[Date "%s"]\n[Round "1"]\n[White "%s"]\n[Black "%s"]\n[Result "%s"]\n\n%s %s',
   date,white,black,result,table.concat(mt," "),result
  )
  return pgn,nil
@@ -756,6 +681,9 @@ local S={
  pgnArchive={},
 }
 
+-- ============================================================
+-- CORE UTILS
+-- ============================================================
 local function remainMs(s)
  if s and s.clocks and type(s.clockFor)=="function" and s.myColor then
   local ok,ms=pcall(function()
@@ -1215,12 +1143,10 @@ local function updateBest(fen,r,forceVisual)
   S.evalGraphData[#S.evalGraphData+1]={cp=cp,winPct=S.lastEvalWinPct,at=os.clock()}
   while #S.evalGraphData>40 do table.remove(S.evalGraphData,1) end
  end
- -- v9.1: material
  if CFG.PieceDisplay then
   local mw,mb,md=computeMaterial(fen)
   S.materialWhite=mw S.materialBlack=mb S.materialDiff=md
  end
- -- v9.1: opponent move quality
  if CFG.MoveQuality and S.previousPositionEval
     and S.previousPositionEval.fen and S.previousPositionEval.fen~=fen then
   local weWhite=(S.session and S.session.myColor==1)
@@ -1400,7 +1326,7 @@ local function startAnalysis(fen,moves,force)
 end
 
 -- ============================================================
--- CHOOSE MOVE
+-- CHOOSE MOVE / DELAY
 -- ============================================================
 local function chooseMove(s,res,fen,moves)
  if not res or not res.best then return nil end
@@ -1652,7 +1578,6 @@ local function readState()
  end
  S.session=s
  if S.trackedSession~=s then
-  -- v9.1: archive finished previous session PGN
   if S.trackedSession and S.trackedSession.over then
    local oldPgn=exportPGNForSession(S.trackedSession)
    if oldPgn then
@@ -1732,7 +1657,7 @@ local function readState()
 end
 
 -- ============================================================
--- AUTO RESIGN / DRAW
+-- AUTO ACTIONS
 -- ============================================================
 local function checkAutoActions()
  local s=S.session
@@ -1765,12 +1690,11 @@ local function checkAutoActions()
 end
 
 -- ============================================================
--- SOUND ALERTS
+-- SOUND
 -- ============================================================
 local function playSound(kind)
  if not CFG.SoundAlerts then return end
  pcall(function()
-  local SoundService=game:GetService("SoundService")
   local snd=Instance.new("Sound")
   snd.Volume=0.3
   if kind=="move" then
@@ -1786,9 +1710,142 @@ local function playSound(kind)
 end
 
 -- ============================================================
--- UI
+-- UI CORE
 -- ============================================================
-local TI_F=TweenInfo.new(0.15,Enum.EasingStyle.Quart,Enum.EasingDirection.Out)
+local TI={
+ Fast=TweenInfo.new(0.15,Enum.EasingStyle.Quart,Enum.EasingDirection.Out),
+ Normal=TweenInfo.new(0.25,Enum.EasingStyle.Quart,Enum.EasingDirection.Out),
+ Slow=TweenInfo.new(0.4,Enum.EasingStyle.Quart,Enum.EasingDirection.Out),
+ Fade=TweenInfo.new(0.3,Enum.EasingStyle.Sine,Enum.EasingDirection.Out),
+ FadeIn=TweenInfo.new(0.3,Enum.EasingStyle.Sine,Enum.EasingDirection.In),
+ Drag=TweenInfo.new(0.08,Enum.EasingStyle.Linear,Enum.EasingDirection.Out),
+}
+local function Tween(inst,props,info)
+ local t=T:Create(inst,info or TI.Normal,props) t:Play() return t
+end
+
+local UI_SOUND_IDS={
+ Confirm="rbxassetid://9080070218",
+ Control="rbxassetid://6214955871",
+ Navigation="rbxassetid://4499400560",
+ Toggle="rbxassetid://9119717523",
+}
+local ActiveGlobalScale=1
+local function PlayUISound(id,vol)
+ if not CFG.UISounds then return end
+ if type(id)~="string" or id=="" then return end
+ local s=Instance.new("Sound")
+ s.Name="MBOT_UI_Sound"
+ s.SoundId=id
+ s.Volume=(vol or 0.5)
+ s.Parent=SoundService
+ s.Ended:Connect(function() if s.Parent then s:Destroy() end end)
+ s:Play()
+ task.delay(8,function() if s.Parent then s:Destroy() end end)
+end
+
+local SharedUIBlur=nil
+local ActiveBlurUsers=0
+local function AcquireUIBlur()
+ if not CFG.BlurEnabled then return end
+ if not SharedUIBlur or not SharedUIBlur.Parent then
+  SharedUIBlur=Instance.new("BlurEffect")
+  SharedUIBlur.Name="MBOT_UIBlur"
+  SharedUIBlur.Size=0
+  SharedUIBlur.Enabled=true
+  SharedUIBlur.Parent=Lighting
+ end
+ ActiveBlurUsers=ActiveBlurUsers+1
+ Tween(SharedUIBlur,{Size=4},TI.Slow)
+end
+local function ReleaseUIBlur()
+ ActiveBlurUsers=math.max(0,ActiveBlurUsers-1)
+ if ActiveBlurUsers~=0 or not SharedUIBlur then return end
+ local eff=SharedUIBlur
+ local out=Tween(eff,{Size=0},TI.Slow)
+ out.Completed:Once(function()
+  if ActiveBlurUsers==0 and SharedUIBlur==eff then
+   if eff and eff.Parent then eff:Destroy() end
+   SharedUIBlur=nil
+  end
+ end)
+end
+
+local function AddBounce(button,scaleFactor)
+ scaleFactor=scaleFactor or 0.96
+ local scaleObj=button:FindFirstChild("__BounceScale")
+ if not scaleObj then
+  scaleObj=Instance.new("UIScale")
+  scaleObj.Name="__BounceScale"
+  scaleObj.Scale=1
+  scaleObj.Parent=button
+ end
+ local up=T:Create(scaleObj,TI.Fast,{Scale=scaleFactor})
+ local down=T:Create(scaleObj,TI.Fast,{Scale=1})
+ button.InputBegan:Connect(function(input)
+  if input.UserInputType==Enum.UserInputType.MouseButton1
+     or input.UserInputType==Enum.UserInputType.Touch then
+   up:Play()
+  end
+ end)
+ button.InputEnded:Connect(function(input)
+  if input.UserInputType==Enum.UserInputType.MouseButton1
+     or input.UserInputType==Enum.UserInputType.Touch then
+   down:Play()
+  end
+ end)
+end
+
+local function MakeDraggable(topbar,object,canDrag)
+ topbar.Active=true object.Active=true
+ local dragging=false
+ local activeInput,activeInputType
+ local dragStart,startPos
+ local changedConn,endedConn
+ local function StopDragging()
+  dragging=false activeInput=nil activeInputType=nil
+  if changedConn then changedConn:Disconnect() changedConn=nil end
+  if endedConn then endedConn:Disconnect() endedConn=nil end
+ end
+ local function MoveTo(position)
+  if not dragging or not object or not object.Parent then return end
+  local delta=(position-dragStart)/math.max(ActiveGlobalScale,0.05)
+  object.Position=UDim2.new(
+   startPos.X.Scale,startPos.X.Offset+delta.X,
+   startPos.Y.Scale,startPos.Y.Offset+delta.Y
+  )
+ end
+ topbar.InputBegan:Connect(function(input)
+  if activeInput then return end
+  if input.UserInputType~=Enum.UserInputType.MouseButton1
+     and input.UserInputType~=Enum.UserInputType.Touch then return end
+  if canDrag and not canDrag() then return end
+  activeInput=input
+  activeInputType=input.UserInputType
+  dragStart=input.Position
+  startPos=object.Position
+  dragging=true
+  if activeInputType==Enum.UserInputType.Touch then
+   changedConn=U.TouchMoved:Connect(function(touch)
+    if touch==activeInput then MoveTo(touch.Position) end
+   end)
+   endedConn=U.TouchEnded:Connect(function(touch)
+    if touch==activeInput then StopDragging() end
+   end)
+  else
+   changedConn=U.InputChanged:Connect(function(inp)
+    if inp.UserInputType==Enum.UserInputType.MouseMovement then
+     MoveTo(inp.Position)
+    end
+   end)
+   endedConn=U.InputEnded:Connect(function(inp)
+    if inp.UserInputType==Enum.UserInputType.MouseButton1 then
+     StopDragging()
+    end
+   end)
+  end
+ end)
+end
 
 local function mk(cls,props,parent)
  local i=Instance.new(cls)
@@ -1800,197 +1857,208 @@ local function corner(i,r) mk("UICorner",{CornerRadius=UDim.new(0,r)},i) end
 local function stroke(i,c,t,tr) mk("UIStroke",{Color=c or COL.stroke,Thickness=t or 1,Transparency=tr or 0.2},i) end
 
 local pg=pl:WaitForChild("PlayerGui")
-local gui=mk("ScreenGui",{
- Name="MBOT_CHESS_V91",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=100
-},pg)
-local ddGui=mk("ScreenGui",{
- Name="MBOT_DROPDOWN",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=200
-},pg)
-local toastGui=mk("ScreenGui",{
- Name="MBOT_TOAST",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=250
-},pg)
+local gui=mk("ScreenGui",{Name="MBOT_CHESS_V101",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=100},pg)
+local ddGui=mk("ScreenGui",{Name="MBOT_DROPDOWN",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=200},pg)
+local toastGui=mk("ScreenGui",{Name="MBOT_TOAST",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=250},pg)
 
-local function calcScale()
- local cam=workspace.CurrentCamera
- local vp=cam and cam.ViewportSize or Vector2.new(1280,720)
- local widthScale=vp.X/420
- local heightScale=vp.Y/650
- return math.clamp(math.min(widthScale,heightScale),0.78,1.06)
-end
-local UISCALE=calcScale()
-local scaleObjects={}
-local function registerScale(obj)
- local scale=mk("UIScale",{Scale=UISCALE},obj)
- table.insert(scaleObjects,scale)
- return scale
-end
-
+-- ============================================================
 -- TOAST
+-- ============================================================
 local toastQueue={}
 local toastActive=false
 local function showToast(text,kind,duration)
  table.insert(toastQueue,{text=text,kind=kind or "info",duration=duration or 2.5})
- if not toastActive then
-  task.spawn(function()
-   toastActive=true
-   while #toastQueue>0 do
-    local item=table.remove(toastQueue,1)
-    local color=item.kind=="error" and COL.bad
-      or item.kind=="success" and COL.good
-      or item.kind=="warn" and Color3.fromRGB(255,200,90)
-      or COL.accent
-    local toast=mk("Frame",{
-     Size=UDim2.fromOffset(260,44),
-     Position=UDim2.new(0.5,0,1,-60),
-     AnchorPoint=Vector2.new(0.5,1),
-     BackgroundColor3=COL.bg,BorderSizePixel=0,Visible=true,
-     ZIndex=10
-    },toastGui)
-    corner(toast,10)
-    stroke(toast,color,1,0.3)
-    local accentBar=mk("Frame",{
-     Size=UDim2.fromOffset(4,32),Position=UDim2.fromOffset(8,6),
-     BackgroundColor3=color,BorderSizePixel=0,ZIndex=11
-    },toast)
-    corner(accentBar,2)
-    mk("TextLabel",{
-     Size=UDim2.new(1,-24,1,0),Position=UDim2.fromOffset(18,0),
-     BackgroundTransparency=1,Text=item.text,
-     TextColor3=COL.text,TextSize=11,Font=Enum.Font.GothamMedium,
-     TextXAlignment=Enum.TextXAlignment.Left,ZIndex=11
-    },toast)
-    toast.Position=UDim2.new(0.5,0,1,80)
-    T:Create(toast,TI_F,{Position=UDim2.new(0.5,0,1,-60)}):Play()
-    task.wait(item.duration)
-    T:Create(toast,TI_F,{Position=UDim2.new(0.5,0,1,80)}):Play()
-    task.wait(0.15)
-    pcall(function() toast:Destroy() end)
-   end
-   toastActive=false
-  end)
- end
-end
-
--- DRAG
-local dragConnections={}
-local function makeDrag(target,handle)
- local dragging=false
- local startPointer,startAbsolute
- local activeTouch=nil
- local beginConn=handle.InputBegan:Connect(function(input)
-  local kind=input.UserInputType
-  if kind==Enum.UserInputType.MouseButton1 or kind==Enum.UserInputType.Touch then
-   dragging=true
-   activeTouch=(kind==Enum.UserInputType.Touch) and input or nil
-   startPointer=input.Position
-   startAbsolute=target.AbsolutePosition
+ if toastActive then return end
+ task.spawn(function()
+  toastActive=true
+  while #toastQueue>0 do
+   local item=table.remove(toastQueue,1)
+   local color=item.kind=="error" and COL.bad
+    or item.kind=="success" and COL.good
+    or item.kind=="warn" and Color3.fromRGB(255,200,90)
+    or COL.accent
+   local toast=mk("Frame",{
+    Size=UDim2.fromOffset(280,46),
+    Position=UDim2.new(0.5,0,1,90),
+    AnchorPoint=Vector2.new(0.5,1),
+    BackgroundColor3=COL.bg,BorderSizePixel=0,Visible=true,ZIndex=10
+   },toastGui)
+   corner(toast,10) stroke(toast,color,1,0.3)
+   local bar=mk("Frame",{Size=UDim2.fromOffset(4,34),Position=UDim2.fromOffset(8,6),BackgroundColor3=color,BorderSizePixel=0,ZIndex=11},toast)
+   corner(bar,2)
+   mk("TextLabel",{
+    Size=UDim2.new(1,-24,1,0),Position=UDim2.fromOffset(18,0),
+    BackgroundTransparency=1,Text=item.text,
+    TextColor3=COL.text,TextSize=11,Font=Enum.Font.GothamMedium,
+    TextXAlignment=Enum.TextXAlignment.Left,ZIndex=11
+   },toast)
+   Tween(toast,{Position=UDim2.new(0.5,0,1,-60)},TI.Fast)
+   task.wait(item.duration)
+   Tween(toast,{Position=UDim2.new(0.5,0,1,90)},TI.Fast)
+   task.wait(0.2)
+   pcall(function() toast:Destroy() end)
   end
+  toastActive=false
  end)
- table.insert(dragConnections,beginConn)
- local endConn=U.InputEnded:Connect(function(input)
-  if input.UserInputType==Enum.UserInputType.MouseButton1
-     or (input.UserInputType==Enum.UserInputType.Touch
-         and (activeTouch==nil or input==activeTouch)) then
-   dragging=false
-   activeTouch=nil
-  end
- end)
- table.insert(dragConnections,endConn)
- local moveConn=U.InputChanged:Connect(function(input)
-  if not dragging then return end
-  if activeTouch and input~=activeTouch and input.UserInputType~=Enum.UserInputType.Touch then return end
-  if input.UserInputType~=Enum.UserInputType.MouseMovement
-     and input.UserInputType~=Enum.UserInputType.Touch then return end
-  local delta=input.Position-startPointer
-  local cam=workspace.CurrentCamera
-  local vp=cam and cam.ViewportSize or Vector2.new(1280,720)
-  local size=target.AbsoluteSize
-  local nx=math.clamp(startAbsolute.X+delta.X,0,math.max(0,vp.X-size.X))
-  local ny=math.clamp(startAbsolute.Y+delta.Y,0,math.max(0,vp.Y-size.Y))
-  target.Position=UDim2.fromOffset(nx,ny)
- end)
- table.insert(dragConnections,moveConn)
 end
 
 -- ============================================================
--- MAIN PANEL
+-- WINDOW
 -- ============================================================
-local panel=mk("Frame",{
- Size=UDim2.fromOffset(320,470),Position=UDim2.fromOffset(16,16),
- BackgroundColor3=COL.bg,BorderSizePixel=0,Active=true
+local WIN_W=620
+local WIN_H=460
+local win=mk("Frame",{
+ Size=UDim2.fromOffset(WIN_W,WIN_H),
+ Position=UDim2.new(0.5,0,0.5,0),
+ AnchorPoint=Vector2.new(0.5,0.5),
+ BackgroundColor3=COL.bg,BorderSizePixel=0,Active=true,Visible=false
 },gui)
-corner(panel,12)
-registerScale(panel)
-stroke(panel,COL.stroke,1,0.3)
-local panelGrad=mk("UIGradient",{
- Rotation=90,
- Color=ColorSequence.new(COL.gradTop,COL.gradBot)
-},panel)
+corner(win,12)
+stroke(win,COL.stroke,1,0.25)
+local winGrad=mk("UIGradient",{Rotation=90,Color=ColorSequence.new(COL.gradTop,COL.gradBot)},win)
 
-local header=mk("Frame",{
- Size=UDim2.new(1,0,0,48),BackgroundTransparency=1,Active=true
-},panel)
-local logo=mk("Frame",{
- Size=UDim2.fromOffset(22,22),Position=UDim2.fromOffset(12,13),
- BackgroundColor3=COL.accent,BorderSizePixel=0
-},header)
+local header=mk("Frame",{Size=UDim2.new(1,0,0,48),BackgroundTransparency=1,Active=true},win)
+local logo=mk("Frame",{Size=UDim2.fromOffset(22,22),Position=UDim2.fromOffset(14,13),BackgroundColor3=COL.accent,BorderSizePixel=0},header)
 corner(logo,5)
-mk("UIGradient",{
- Color=ColorSequence.new(COL.accent,COL.accentD),Rotation=45
-},logo)
+mk("UIGradient",{Color=ColorSequence.new(COL.accent,COL.accentD),Rotation=45},logo)
+mk("TextLabel",{Size=UDim2.fromOffset(180,22),Position=UDim2.fromOffset(44,6),BackgroundTransparency=1,
+ Text="MBOT CHESS",TextColor3=COL.text,TextSize=15,Font=Enum.Font.GothamBold,TextXAlignment=Enum.TextXAlignment.Left},header)
+mk("TextLabel",{Size=UDim2.fromOffset(180,14),Position=UDim2.fromOffset(44,26),BackgroundTransparency=1,
+ Text="v10.1 · ZyronX UI",TextColor3=COL.sub,TextSize=9,Font=Enum.Font.GothamMedium,TextXAlignment=Enum.TextXAlignment.Left},header)
 
-mk("TextLabel",{
- Size=UDim2.new(1,-110,0,22),Position=UDim2.fromOffset(42,6),
- BackgroundTransparency=1,Text="MBOT CHESS",
- TextColor3=COL.text,TextSize=15,Font=Enum.Font.GothamBold,
- TextXAlignment=Enum.TextXAlignment.Left
-},header)
-mk("TextLabel",{
- Size=UDim2.new(1,-110,0,14),Position=UDim2.fromOffset(42,26),
- BackgroundTransparency=1,Text="DUAL ANALYSIS  ·  v9.1",
- TextColor3=COL.sub,TextSize=9,Font=Enum.Font.GothamMedium,
- TextXAlignment=Enum.TextXAlignment.Left
-},header)
-
-local statusDot=mk("Frame",{
- Size=UDim2.fromOffset(8,8),Position=UDim2.new(1,-58,0.5,-4),
- BackgroundColor3=COL.sub,BorderSizePixel=0
-},header)
+local statusDot=mk("Frame",{Size=UDim2.fromOffset(8,8),Position=UDim2.new(1,-108,0.5,-4),BackgroundColor3=COL.sub,BorderSizePixel=0},header)
 corner(statusDot,4)
 
-local hideBtn=mk("TextButton",{
- Size=UDim2.fromOffset(24,24),Position=UDim2.new(1,-30,0,10),
+local minBtn=mk("TextButton",{
+ Size=UDim2.fromOffset(26,26),Position=UDim2.new(1,-64,0.5,-13),
  BackgroundColor3=COL.togOff,BorderSizePixel=0,Text="–",
  TextColor3=COL.sub,TextSize=16,Font=Enum.Font.GothamBold,AutoButtonColor=false
 },header)
-corner(hideBtn,5)
+corner(minBtn,6) AddBounce(minBtn)
+minBtn.MouseButton1Click:Connect(function()
+ PlayUISound(UI_SOUND_IDS.Control)
+ win.Visible=false
+ floatBtn.Visible=true
+ closeDropdown()
+ ReleaseUIBlur()
+end)
 
-local body=mk("ScrollingFrame",{
- Size=UDim2.new(1,-16,1,-60),Position=UDim2.fromOffset(8,54),
+local closeBtn=mk("TextButton",{
+ Size=UDim2.fromOffset(26,26),Position=UDim2.new(1,-34,0.5,-13),
+ BackgroundColor3=Color3.fromRGB(55,31,43),BorderSizePixel=0,Text="×",
+ TextColor3=COL.bad,TextSize=18,Font=Enum.Font.GothamBold,AutoButtonColor=false
+},header)
+corner(closeBtn,6) AddBounce(closeBtn)
+closeBtn.MouseButton1Click:Connect(function()
+ PlayUISound(UI_SOUND_IDS.Confirm)
+ CFG.AutoPlay=false
+ CFG.Hint=false
+ S.pendingMove=nil S.pendingSession=nil S.pendingAuto=false
+ clearHintVisual() clearLastMove() closeDropdown()
+ win.Visible=false floatBtn.Visible=true
+ ReleaseUIBlur()
+ showToast("Cheat disabled","warn",1.5)
+end)
+
+MakeDraggable(header,win)
+
+local searchBox=mk("TextBox",{
+ Size=UDim2.new(1,-32,0,32),Position=UDim2.fromOffset(16,56),
+ BackgroundColor3=COL.card,BorderSizePixel=0,
+ PlaceholderText="Search settings...",
+ PlaceholderColor3=COL.sub,Text="",TextColor3=COL.text,TextSize=12,
+ Font=Enum.Font.Gotham,TextXAlignment=Enum.TextXAlignment.Left,
+ ClearTextOnFocus=false
+},win)
+corner(searchBox,8) stroke(searchBox,COL.stroke,1,0.45)
+mk("UIPadding",{PaddingLeft=UDim.new(0,12),PaddingRight=UDim.new(0,12)},searchBox)
+
+local sidebar=mk("ScrollingFrame",{
+ Size=UDim2.fromOffset(150,WIN_H-104),Position=UDim2.fromOffset(16,96),
  BackgroundTransparency=1,BorderSizePixel=0,ScrollBarThickness=2,
  ScrollBarImageColor3=COL.accent,CanvasSize=UDim2.new(0,0,0,0),
  AutomaticCanvasSize=Enum.AutomaticSize.Y
-},panel)
-mk("UIListLayout",{Padding=UDim.new(0,6),SortOrder=Enum.SortOrder.LayoutOrder},body)
+},win)
+mk("UIListLayout",{Padding=UDim.new(0,4),SortOrder=Enum.SortOrder.LayoutOrder},sidebar)
 
+local content=mk("Frame",{
+ Size=UDim2.fromOffset(WIN_W-150-48,WIN_H-104),Position=UDim2.fromOffset(150+32,96),
+ BackgroundTransparency=1,BorderSizePixel=0
+},win)
+
+local NAV={
+ {id="engine",label="Engine"},
+ {id="visual",label="Visual"},
+ {id="opening",label="Opening"},
+ {id="auto",label="Auto Actions"},
+ {id="interface",label="Interface"},
+ {id="pgnexport",label="PGN / Export"},
+}
+local navButtons={}
+local currentPage="engine"
+local pageContainers={}
+
+local function selectPage(id)
+ currentPage=id
+ for _,b in ipairs(navButtons) do
+  local active=(b.id==id)
+  Tween(b.btn,{BackgroundColor3=active and COL.accentD or COL.card},TI.Fast)
+  b.label.TextColor3=active and Color3.fromRGB(255,255,255) or COL.text
+ end
+ for pid,container in pairs(pageContainers) do
+  container.Visible=(pid==id)
+ end
+ PlayUISound(UI_SOUND_IDS.Navigation,0.35)
+end
+
+for i,item in ipairs(NAV) do
+ local btn=mk("TextButton",{
+  Size=UDim2.new(1,-4,0,36),LayoutOrder=i,
+  BackgroundColor3=COL.card,BorderSizePixel=0,Text="",AutoButtonColor=false
+ },sidebar)
+ corner(btn,8) AddBounce(btn)
+ local lbl=mk("TextLabel",{
+  Size=UDim2.new(1,-16,1,0),Position=UDim2.fromOffset(10,0),
+  BackgroundTransparency=1,Text=item.label,TextColor3=COL.text,
+  TextSize=12,Font=Enum.Font.GothamMedium,TextXAlignment=Enum.TextXAlignment.Left
+ },btn)
+ btn.MouseButton1Click:Connect(function()
+  selectPage(item.id)
+ end)
+ navButtons[#navButtons+1]={id=item.id,btn=btn,label=lbl}
+end
+
+for _,item in ipairs(NAV) do
+ local pc=mk("ScrollingFrame",{
+  Size=UDim2.new(1,0,1,0),BackgroundTransparency=1,BorderSizePixel=0,
+  ScrollBarThickness=2,ScrollBarImageColor3=COL.accent,
+  CanvasSize=UDim2.new(0,0,0,0),AutomaticCanvasSize=Enum.AutomaticSize.Y,
+  Visible=(item.id=="engine")
+ },content)
+ mk("UIListLayout",{Padding=UDim.new(0,6),SortOrder=Enum.SortOrder.LayoutOrder},pc)
+ pageContainers[item.id]=pc
+end
+
+-- ============================================================
+-- UI COMPONENT BUILDERS
+-- ============================================================
 local UI_Toggles={}
 local UI_Dropdowns={}
 
-local function addSection(text,order)
+local function addSection(pc,text,order)
  return mk("TextLabel",{
-  Size=UDim2.new(1,-4,0,18),LayoutOrder=order,BackgroundTransparency=1,
+  Size=UDim2.new(1,-4,0,20),LayoutOrder=order,BackgroundTransparency=1,
   Text=text,TextColor3=COL.sub,TextSize=10,Font=Enum.Font.GothamBold,
   TextXAlignment=Enum.TextXAlignment.Left
- },body)
+ },pc)
 end
 
-local function addToggle(key,text,order,get,set,cb)
+local function addToggle(pc,key,text,order,get,set,cb)
  local row=mk("TextButton",{
   Size=UDim2.new(1,-4,0,34),LayoutOrder=order,
   BackgroundColor3=COL.card,BorderSizePixel=0,Text="",AutoButtonColor=false
- },body)
- corner(row,8)
- stroke(row,COL.stroke,1,0.45)
+ },pc)
+ corner(row,8) stroke(row,COL.stroke,1,0.45)
  mk("TextLabel",{
   Size=UDim2.new(1,-56,1,0),Position=UDim2.fromOffset(10,0),
   BackgroundTransparency=1,Text=text,TextColor3=COL.text,
@@ -2001,9 +2069,7 @@ local function addToggle(key,text,order,get,set,cb)
   BackgroundColor3=COL.togOff,BorderSizePixel=0
  },row)
  corner(track,9)
- local grad=mk("UIGradient",{
-  Color=ColorSequence.new(COL.accentD,COL.accent),Enabled=false
- },track)
+ local grad=mk("UIGradient",{Color=ColorSequence.new(COL.accentD,COL.accent),Enabled=false},track)
  local knob=mk("Frame",{
   Size=UDim2.fromOffset(14,14),Position=UDim2.fromOffset(2,2),
   BackgroundColor3=Color3.fromRGB(150,150,150),BorderSizePixel=0
@@ -2016,10 +2082,12 @@ local function addToggle(key,text,order,get,set,cb)
   knob.Position=on and UDim2.fromOffset(18,2) or UDim2.fromOffset(2,2)
   knob.BackgroundColor3=on and Color3.fromRGB(255,255,255) or Color3.fromRGB(150,150,150)
  end
+ AddBounce(row)
  row.MouseButton1Click:Connect(function()
   local nv=not get()
   set(nv)
   paint()
+  PlayUISound(UI_SOUND_IDS.Toggle,0.4)
   if cb then cb(nv) end
  end)
  paint()
@@ -2027,7 +2095,6 @@ local function addToggle(key,text,order,get,set,cb)
  return row
 end
 
--- DROPDOWN
 local activeDropdownFrame=nil
 local activeDropdownOverlay=nil
 local function closeDropdown()
@@ -2043,77 +2110,67 @@ end
 
 local function openDropdown(anchor,options,current,fmt,onSelect)
  closeDropdown()
- local vp=workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize
-   or Vector2.new(1280,720)
+ local vp=workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1280,720)
  local ax=anchor.AbsolutePosition.X
  local ay=anchor.AbsolutePosition.Y
  local aw=anchor.AbsoluteSize.X
  local ah=anchor.AbsoluteSize.Y
  local itemH=28
  local pad=6
- local listH=math.min(#options*itemH+pad*2,200)
- local w=math.max(aw,170)
+ local listH=math.min(#options*itemH+pad*2,220)
+ local w=math.max(aw,180)
  w=math.min(w,vp.X-20)
  local x=math.clamp(ax,8,vp.X-w-8)
  local y=ay+ah+2
  if y+listH>vp.Y-10 then y=ay-listH-2 end
  y=math.max(y,8)
-
  activeDropdownOverlay=mk("TextButton",{
   Size=UDim2.new(1,0,1,0),BackgroundTransparency=1,Text="",
   AutoButtonColor=false,ZIndex=1
  },ddGui)
  activeDropdownOverlay.MouseButton1Click:Connect(function() closeDropdown() end)
-
  local dd=mk("Frame",{
   Size=UDim2.fromOffset(w,listH),Position=UDim2.fromOffset(x,y),
   BackgroundColor3=COL.ddBG,BorderSizePixel=0,ZIndex=2
  },ddGui)
- corner(dd,8)
- stroke(dd,COL.accent,1,0.4)
+ corner(dd,8) stroke(dd,COL.accent,1,0.4)
  activeDropdownFrame=dd
-
  local sf=mk("ScrollingFrame",{
   Size=UDim2.new(1,-8,1,-8),Position=UDim2.fromOffset(4,4),
   BackgroundTransparency=1,BorderSizePixel=0,
   ScrollBarThickness=2,ScrollBarImageColor3=COL.accent,
-  CanvasSize=UDim2.new(0,0,0,0),
-  AutomaticCanvasSize=Enum.AutomaticSize.Y,ZIndex=3
+  CanvasSize=UDim2.new(0,0,0,0),AutomaticCanvasSize=Enum.AutomaticSize.Y,ZIndex=3
  },dd)
- mk("UIListLayout",{
-  Padding=UDim.new(0,2),SortOrder=Enum.SortOrder.LayoutOrder
- },sf)
-
+ mk("UIListLayout",{Padding=UDim.new(0,2),SortOrder=Enum.SortOrder.LayoutOrder},sf)
  for i,opt in ipairs(options) do
   local isSel=(opt==current)
   local ob=mk("TextButton",{
    Size=UDim2.new(1,-4,0,itemH-2),LayoutOrder=i,
    BackgroundColor3=isSel and COL.accentD or COL.card,
-   BorderSizePixel=0,
-   Text=fmt and fmt(opt) or tostring(opt),
+   BorderSizePixel=0,Text=fmt and fmt(opt) or tostring(opt),
    TextColor3=isSel and Color3.fromRGB(255,255,255) or COL.text,
    TextSize=12,Font=isSel and Enum.Font.GothamBold or Enum.Font.Gotham,
    AutoButtonColor=false,ZIndex=4
   },sf)
-  corner(ob,6)
+  corner(ob,6) AddBounce(ob)
   if not isSel then
-   ob.MouseEnter:Connect(function() ob.BackgroundColor3=COL.ddHover end)
-   ob.MouseLeave:Connect(function() ob.BackgroundColor3=COL.card end)
+   ob.MouseEnter:Connect(function() Tween(ob,{BackgroundColor3=COL.ddHover},TI.Fast) end)
+   ob.MouseLeave:Connect(function() Tween(ob,{BackgroundColor3=COL.card},TI.Fast) end)
   end
   ob.MouseButton1Click:Connect(function()
    onSelect(opt)
+   PlayUISound(UI_SOUND_IDS.Confirm,0.4)
    closeDropdown()
   end)
  end
 end
 
-local function addDropdown(key,text,order,options,get,set,fmt,onChange)
+local function addDropdown(pc,key,text,order,options,get,set,fmt,onChange)
  local row=mk("TextButton",{
   Size=UDim2.new(1,-4,0,34),LayoutOrder=order,
   BackgroundColor3=COL.card,BorderSizePixel=0,Text="",AutoButtonColor=false
- },body)
- corner(row,8)
- stroke(row,COL.stroke,1,0.45)
+ },pc)
+ corner(row,8) stroke(row,COL.stroke,1,0.45)
  mk("TextLabel",{
   Size=UDim2.new(0.45,0,1,0),Position=UDim2.fromOffset(10,0),
   BackgroundTransparency=1,Text=text,TextColor3=COL.sub,
@@ -2124,16 +2181,15 @@ local function addDropdown(key,text,order,options,get,set,fmt,onChange)
   BackgroundTransparency=1,Text="",TextColor3=COL.accent,
   TextSize=12,Font=Enum.Font.GothamBold,TextXAlignment=Enum.TextXAlignment.Right
  },row)
- mk("TextLabel",{
-  Size=UDim2.fromOffset(14,14),Position=UDim2.new(1,-18,0.5,-7),
-  BackgroundTransparency=1,Text="▾",TextColor3=COL.sub,
-  TextSize=12,Font=Enum.Font.GothamBold
- },row)
+ mk("TextLabel",{Size=UDim2.fromOffset(14,14),Position=UDim2.new(1,-18,0.5,-7),
+  BackgroundTransparency=1,Text="▾",TextColor3=COL.sub,TextSize=12,Font=Enum.Font.GothamBold},row)
  local function paint()
   local cur=get()
   val.Text=fmt and fmt(cur) or tostring(cur)
  end
+ AddBounce(row)
  row.MouseButton1Click:Connect(function()
+  PlayUISound(UI_SOUND_IDS.Control,0.35)
   openDropdown(row,options,get(),fmt,function(opt)
    set(opt)
    paint()
@@ -2143,6 +2199,21 @@ local function addDropdown(key,text,order,options,get,set,fmt,onChange)
  paint()
  UI_Dropdowns[key]=paint
  return row
+end
+
+local function addButton(pc,text,order,color,onClick)
+ local btn=mk("TextButton",{
+  Size=UDim2.new(1,-4,0,34),LayoutOrder=order,
+  BackgroundColor3=color or COL.togOff,BorderSizePixel=0,Text=text,
+  TextColor3=COL.text,TextSize=11,Font=Enum.Font.GothamBold,AutoButtonColor=false
+ },pc)
+ corner(btn,8) stroke(btn,COL.stroke,1,0.5)
+ AddBounce(btn)
+ btn.MouseButton1Click:Connect(function()
+  PlayUISound(UI_SOUND_IDS.Control,0.35)
+  if onClick then onClick() end
+ end)
+ return btn
 end
 
 refreshUI=function()
@@ -2158,32 +2229,26 @@ local function invalidateForRating()
 end
 
 -- ============================================================
--- UI BUILD
+-- BUILD PAGES
 -- ============================================================
-addSection("PLAY & ENGINE",1)
-addToggle("AutoPlay","Auto Play",2,
+local pcEngine=pageContainers.engine
+addSection(pcEngine,"ENGINE",1)
+addToggle(pcEngine,"AutoPlay","Auto Play",2,
  function() return CFG.AutoPlay end,
  function(v)
   CFG.AutoPlay=v
   if not v then
    S.pendingMove=nil S.pendingSession=nil S.pendingAuto=false
   else
-   S.lastCommittedFen=nil
-   S.commitBlockedFen=nil
-   S.commitAwaitFen=nil
-   S.commitAwaitRetries=0
-   S.commitStallNotified=false
-   S.autoCommitFailures=0
+   S.lastCommittedFen=nil S.commitBlockedFen=nil S.commitAwaitFen=nil
+   S.commitAwaitRetries=0 S.commitStallNotified=false S.autoCommitFailures=0
    showToast("Auto Play aktif","success",1.5)
   end
   if v and S.isMyTurn and S.fen and S.session then
-   if not analyzing or analyzeFen~=S.fen then
-    startAnalysis(S.fen,S.session.ucis or {})
-   end
+   if not analyzing or analyzeFen~=S.fen then startAnalysis(S.fen,S.session.ucis or {}) end
   end
  end)
-
-addToggle("Hint","Best Move Overlay",3,
+addToggle(pcEngine,"Hint","Best Move Overlay",3,
  function() return CFG.Hint end,
  function(v)
   CFG.Hint=v
@@ -2198,79 +2263,50 @@ addToggle("Hint","Best Move Overlay",3,
    end
   end
  end)
-
-addToggle("MultiPV","Alternative Analysis",4,
+addToggle(pcEngine,"MultiPV","Alternative Analysis",4,
  function() return CFG.MultiPV end,
  function(v)
-  CFG.MultiPV=v
-  S.pvCandidates={}
+  CFG.MultiPV=v S.pvCandidates={}
   if v and S.fen and S.isMyTurn and S.bestUci then
    startAnalysis(S.fen,S.session and S.session.ucis or {},true)
   else renderHintLayers(true) end
  end)
-
-addDropdown("EnemyRating","Opponent ELO",5,ELO_OPTS,
- function() return CFG.EnemyRating end,
- function(v) CFG.EnemyRating=v end,
+addDropdown(pcEngine,"EnemyRating","Opponent ELO",5,ELO_OPTS,
+ function() return CFG.EnemyRating end,function(v) CFG.EnemyRating=v end,
  function(v) return tostring(v) end,
  function() invalidateForRating() end)
-
-addDropdown("Accuracy","Move Accuracy",6,ACC_OPTS,
- function() return CFG.Accuracy end,
- function(v) CFG.Accuracy=v end,
- function(v)
-  if v==0 then return "Auto (ELO)" end
-  return tostring(v).."%"
- end,
+addDropdown(pcEngine,"Accuracy","Move Accuracy",6,ACC_OPTS,
+ function() return CFG.Accuracy end,function(v) CFG.Accuracy=v end,
+ function(v) if v==0 then return "Auto (ELO)" end return tostring(v).."%" end,
  function()
   if S.pendingMove and S.pendingFen==S.fen then S.pendingMove=nil end
   invalidateForRating()
  end)
-
-addDropdown("ThinkMode","Think Time",7,THINK_OPTS,
- function() return CFG.ThinkMode end,
- function(v) CFG.ThinkMode=v end,
- function(v)
-  if v==0 then return "Auto (ELO)" end
-  return string.format("%.1fs",v)
- end,
+addDropdown(pcEngine,"ThinkMode","Think Time",7,THINK_OPTS,
+ function() return CFG.ThinkMode end,function(v) CFG.ThinkMode=v end,
+ function(v) if v==0 then return "Auto (ELO)" end return string.format("%.1fs",v) end,
  function() invalidateForRating() end)
-
-addDropdown("Mode","Analysis Mode",8,MODE_OPTS,
+addDropdown(pcEngine,"Mode","Analysis Mode",8,MODE_OPTS,
  function() return CFG.Mode end,
  function(v)
-  CFG.Mode=v
-  S.pendingMove=nil S.pendingSession=nil S.pendingAuto=false
+  CFG.Mode=v S.pendingMove=nil S.pendingSession=nil S.pendingAuto=false
   if updateGrandmasterChoice and S.fen then updateGrandmasterChoice(S.fen) end
   renderHintLayers(true)
  end,
  function(v) return v=="Grandmaster" and "Grandmaster Mode" or "Engine Mode" end,
  function() end)
-
-addDropdown("GMProfile","GM Style",9,GM_PROFILES,
+addDropdown(pcEngine,"GMProfile","GM Style",9,GM_PROFILES,
  function() return CFG.GMProfile end,
  function(v)
   CFG.GMProfile=v
   if updateGrandmasterChoice and S.fen then updateGrandmasterChoice(S.fen) end
   renderHintLayers(true)
  end,
- function(v) return v end,
- function() end)
+ function(v) return v end,function() end)
 
-addSection("OPENING BOOK",10)
-local openingNames={"Random"}
-for _,op in ipairs(OPENINGS) do openingNames[#openingNames+1]=op.name end
-addDropdown("Opening","Opening",11,openingNames,
- function() return CFG.OpeningName end,
- function(v) CFG.OpeningName=v end,
- function(v) return v end,
- function()
-  S.openingChosen=nil S.openingDeviation=false S.openingName="menunggu"
-  if S.session then updateOpening(S.session) end
- end)
-
-addSection("BOARD & VISUALS",12)
-addToggle("MultiHint","Previous Best Arrows",13,
+local pcVisual=pageContainers.visual
+addSection(pcVisual,"BOARD & VISUAL",1)
+addToggle(pcVisual,"MultiHint","Previous Best Arrows",2,
  function() return CFG.MultiHint end,
  function(v)
   CFG.MultiHint=v
@@ -2283,228 +2319,193 @@ addToggle("MultiHint","Previous Best Arrows",13,
   end
   renderHintLayers(true)
  end)
-
-addToggle("PersistArrows","Keep Arrows on Selection",14,
+addToggle(pcVisual,"PersistArrows","Keep Arrows on Selection",3,
  function() return CFG.PersistArrows end,
- function(v)
-  CFG.PersistArrows=v
-  if v then renderHintLayers(true) end
- end)
-
-addDropdown("PVCount","Candidate Count",15,{2,3,4,5},
- function() return CFG.PVCount end,
- function(v) CFG.PVCount=v end,
+ function(v) CFG.PersistArrows=v if v then renderHintLayers(true) end end)
+addDropdown(pcVisual,"PVCount","Candidate Count",4,{2,3,4,5},
+ function() return CFG.PVCount end,function(v) CFG.PVCount=v end,
  function(v) return tostring(v).." lines" end,
  function()
   if CFG.MultiPV and S.fen and S.session and S.isMyTurn then
    startAnalysis(S.fen,S.session.ucis or {},true)
   end
  end)
-
-addToggle("EvalBar","Evaluation Bar",16,
- function() return CFG.EvalBar end,
- function(v) CFG.EvalBar=v end)
-
-addToggle("LastMoveHL","Last Move Highlight",17,
+addToggle(pcVisual,"EvalBar","Evaluation Bar",5,
+ function() return CFG.EvalBar end,function(v) CFG.EvalBar=v end)
+addToggle(pcVisual,"LastMoveHL","Last Move Highlight",6,
  function() return CFG.LastMoveHL end,
  function(v)
   CFG.LastMoveHL=v
   if not v then clearLastMove() elseif S.session then updateLastMoveFromUcis(S.session) end
  end)
-
-addToggle("ShowMoveHistory","Move History in Panel",18,
- function() return CFG.ShowMoveHistory end,
- function(v) CFG.ShowMoveHistory=v end)
-
-addToggle("ShowEvalGraph","Evaluation Graph",19,
+addToggle(pcVisual,"ShowMoveHistory","Move History in Panel",7,
+ function() return CFG.ShowMoveHistory end,function(v) CFG.ShowMoveHistory=v end)
+addToggle(pcVisual,"ShowEvalGraph","Evaluation Graph",8,
  function() return CFG.ShowEvalGraph end,
- function(v)
-  CFG.ShowEvalGraph=v
-  if graphFrame then graphFrame.Visible=v end
+ function(v) CFG.ShowEvalGraph=v if graphFrame then graphFrame.Visible=v end end)
+addToggle(pcVisual,"PieceDisplay","Material Display",9,
+ function() return CFG.PieceDisplay end,function(v) CFG.PieceDisplay=v end)
+addToggle(pcVisual,"MoveQuality","Opponent Move Quality",10,
+ function() return CFG.MoveQuality end,function(v) CFG.MoveQuality=v end)
+
+local pcOpening=pageContainers.opening
+addSection(pcOpening,"OPENING BOOK",1)
+local openingNames={"Random"}
+for _,op in ipairs(OPENINGS) do openingNames[#openingNames+1]=op.name end
+addDropdown(pcOpening,"Opening","Opening",2,openingNames,
+ function() return CFG.OpeningName end,function(v) CFG.OpeningName=v end,
+ function(v) return v end,
+ function()
+  S.openingChosen=nil S.openingDeviation=false S.openingName="menunggu"
+  if S.session then updateOpening(S.session) end
  end)
 
-addSection("v9.1 ANALYSIS",20)
-addToggle("PieceDisplay","Material Display",21,
- function() return CFG.PieceDisplay end,
- function(v) CFG.PieceDisplay=v end)
-addToggle("MoveQuality","Opponent Move Quality",22,
- function() return CFG.MoveQuality end,
- function(v) CFG.MoveQuality=v end)
-
-addSection("v9 AUTO ACTIONS",23)
-addToggle("AutoResign","Auto Resign (when losing)",24,
+local pcAuto=pageContainers.auto
+addSection(pcAuto,"AUTO ACTIONS",1)
+addToggle(pcAuto,"AutoResign","Auto Resign (when losing)",2,
  function() return CFG.AutoResign end,
- function(v)
-  CFG.AutoResign=v
-  S.autoResignFired=false
- end)
-addToggle("AutoDrawOffer","Auto Draw Offer (equal)",25,
+ function(v) CFG.AutoResign=v S.autoResignFired=false end)
+addToggle(pcAuto,"AutoDrawOffer","Auto Draw Offer (equal)",3,
  function() return CFG.AutoDrawOffer end,
- function(v)
-  CFG.AutoDrawOffer=v
-  S.autoDrawFired=false
- end)
-addToggle("SoundAlerts","Sound Alerts",26,
- function() return CFG.SoundAlerts end,
- function(v) CFG.SoundAlerts=v end)
+ function(v) CFG.AutoDrawOffer=v S.autoDrawFired=false end)
+addToggle(pcAuto,"SoundAlerts","Sound Alerts",4,
+ function() return CFG.SoundAlerts end,function(v) CFG.SoundAlerts=v end)
 
-addSection("INTERFACE & SAFETY",27)
-addToggle("ShowInfo","Live Analysis Panel",28,
- function() return CFG.ShowInfo end,
- function(v) CFG.ShowInfo=v end)
-addToggle("ShowPlay","Play Best Button",29,
- function() return CFG.ShowPlayBtn end,
- function(v) CFG.ShowPlayBtn=v end)
-addToggle("AutoPauseOnError","Auto Pause on Errors",30,
- function() return CFG.AutoPauseOnError end,
- function(v) CFG.AutoPauseOnError=v end)
-addToggle("ShowClock","Show Clock",31,
- function() return CFG.ShowClock end,
- function(v) CFG.ShowClock=v end)
-
-addDropdown("Theme","Theme",32,THEME_OPTS,
+local pcInterface=pageContainers.interface
+addSection(pcInterface,"INTERFACE",1)
+addToggle(pcInterface,"ShowInfo","Live Analysis Panel",2,
+ function() return CFG.ShowInfo end,function(v) CFG.ShowInfo=v end)
+addToggle(pcInterface,"ShowPlay","Play Best Button",3,
+ function() return CFG.ShowPlayBtn end,function(v) CFG.ShowPlayBtn=v end)
+addToggle(pcInterface,"AutoPauseOnError","Auto Pause on Errors",4,
+ function() return CFG.AutoPauseOnError end,function(v) CFG.AutoPauseOnError=v end)
+addToggle(pcInterface,"ShowClock","Show Clock",5,
+ function() return CFG.ShowClock end,function(v) CFG.ShowClock=v end)
+addToggle(pcInterface,"UISounds","UI Sounds",6,
+ function() return CFG.UISounds end,function(v) CFG.UISounds=v end)
+addToggle(pcInterface,"BlurEnabled","Window Blur",7,
+ function() return CFG.BlurEnabled end,function(v) CFG.BlurEnabled=v end)
+addDropdown(pcInterface,"Theme","Theme",8,THEME_OPTS,
  function() return CFG.Theme end,
  function(v)
-  CFG.Theme=v
-  COL=THEMES[v] or THEMES.Midnight
-  showToast("Theme: "..v.." (reload to apply full)","info",2)
+  CFG.Theme=v COL=THEMES[v] or THEMES.Midnight
+  showToast("Theme: "..v.." (reload to apply)","info",2)
  end,
- function(v) return v end,
- function() end)
-
-addToggle("CompactMode","Compact Mode",33,
+ function(v) return v end,function() end)
+addToggle(pcInterface,"CompactMode","Compact Mode",9,
  function() return CFG.CompactMode end,
  function(v)
   CFG.CompactMode=v
-  panel.Size=CFG.CompactMode and UDim2.fromOffset(280,380) or UDim2.fromOffset(320,470)
+  win.Size=CFG.CompactMode and UDim2.fromOffset(520,400) or UDim2.fromOffset(WIN_W,WIN_H)
  end)
-
-local clearArrowsBtn=mk("TextButton",{
- Size=UDim2.new(1,-4,0,32),LayoutOrder=34,
- BackgroundColor3=COL.togOff,BorderSizePixel=0,
- Text="Refresh Arrow Layers",
- TextColor3=COL.text,TextSize=11,Font=Enum.Font.GothamBold,
- AutoButtonColor=false
-},body)
-corner(clearArrowsBtn,8) stroke(clearArrowsBtn,COL.stroke,1,0.5)
-clearArrowsBtn.MouseButton1Click:Connect(function()
- renderHintLayers(true)
- showToast("Arrows refreshed","info",1)
+addButton(pcInterface,"Refresh Arrow Layers",10,COL.togOff,function()
+ renderHintLayers(true) showToast("Arrows refreshed","info",1)
 end)
-
--- v9.1: Export PGN button
-local exportBtn=mk("TextButton",{
- Size=UDim2.new(1,-4,0,32),LayoutOrder=35,
- BackgroundColor3=Color3.fromRGB(31,44,55),BorderSizePixel=0,
- Text="Export PGN (copy + save)",
- TextColor3=COL.accent,TextSize=11,Font=Enum.Font.GothamBold,AutoButtonColor=false
-},body)
-corner(exportBtn,8) stroke(exportBtn,COL.accent,1,0.55)
-exportBtn.MouseButton1Click:Connect(function()
- local pgn,err=exportPGN()
- if not pgn then
-  showToast("PGN: "..tostring(err or "no data"),"warn",1.5)
-  return
- end
- local copied=false
- if type(setclipboard)=="function" then
-  local ok=pcall(setclipboard,pgn)
-  copied=ok
- end
- if type(writefile)=="function" then
-  pcall(writefile,"mbot_pgn_"..tostring(os.time())..".pgn",pgn)
- end
- local archiveCount=#(S.pgnArchive or {})
- local suffix=archiveCount>0 and (" + "..tostring(archiveCount).." archived") or ""
- showToast("PGN exported"..(copied and " (clipboard)" or "")..suffix,"success",2)
-end)
-
-local resetBtn=mk("TextButton",{
- Size=UDim2.new(1,-4,0,32),LayoutOrder=36,
- BackgroundColor3=Color3.fromRGB(55,31,43),BorderSizePixel=0,
- Text="Reset Current Analysis",TextColor3=Color3.fromRGB(255,205,215),
- TextSize=11,Font=Enum.Font.GothamBold,AutoButtonColor=false
-},body)
-corner(resetBtn,8) stroke(resetBtn,COL.bad,1,0.55)
-resetBtn.MouseButton1Click:Connect(function()
+addButton(pcInterface,"Reset Current Analysis",11,Color3.fromRGB(55,31,43),function()
  closeDropdown()
  S.openingChosen=nil S.openingDeviation=false S.openingName="menunggu"
  S.bestUci=nil S.bestSan=nil S.bestResult=nil S.bestDepth=-1
  S.pendingMove=nil S.pendingSan=nil S.pendingFen=nil
- S.deepReady=false S.pvCandidates={} S.hintHistory={}
- S.evalGraphData={}
- analyzeFen=nil
- clearHintVisual() clearLastMove()
+ S.deepReady=false S.pvCandidates={} S.hintHistory={} S.evalGraphData={}
+ analyzeFen=nil clearHintVisual() clearLastMove()
  if S.session then updateOpening(S.session) end
- if S.fen and S.isMyTurn and S.session then
-  startAnalysis(S.fen,S.session.ucis or {},true)
- end
+ if S.fen and S.isMyTurn and S.session then startAnalysis(S.fen,S.session.ucis or {},true) end
  showToast("Analysis reset","warn",1.5)
 end)
 
--- Floating button
+local pcPGN=pageContainers.pgnexport
+addSection(pcPGN,"PGN / EXPORT",1)
+addButton(pcPGN,"Export PGN (copy + save)",2,Color3.fromRGB(31,44,55),function()
+ local pgn,err=exportPGN()
+ if not pgn then showToast("PGN: "..tostring(err or "no data"),"warn",1.5) return end
+ local copied=false
+ if type(setclipboard)=="function" then copied=pcall(setclipboard,pgn) end
+ if type(writefile)=="function" then pcall(writefile,"mbot_pgn_"..tostring(os.time())..".pgn",pgn) end
+ local archiveCount=#(S.pgnArchive or {})
+ local suffix=archiveCount>0 and (" + "..tostring(archiveCount).." archived") or ""
+ showToast("PGN exported"..(copied and " (clipboard)" or "")..suffix,"success",2)
+end)
+addButton(pcPGN,"Export All Archived Games",3,Color3.fromRGB(31,44,55),function()
+ local multi=exportMultiPGN()
+ if not multi then showToast("No archived games","warn",1.5) return end
+ local copied=false
+ if type(setclipboard)=="function" then copied=pcall(setclipboard,multi) end
+ if type(writefile)=="function" then pcall(writefile,"mbot_pgn_all_"..tostring(os.time())..".pgn",multi) end
+ showToast("Multi PGN exported"..(copied and " (clipboard)" or ""),"success",2)
+end)
+
+-- search filter
+local allRows={}
+for _,pc in pairs(pageContainers) do
+ for _,child in ipairs(pc:GetChildren()) do
+  if child:IsA("TextButton") then allRows[#allRows+1]=child end
+ end
+end
+searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+ local q=searchBox.Text:lower()
+ for _,row in ipairs(allRows) do
+  local match=true
+  if q~="" then
+   match=false
+   for _,d in ipairs(row:GetDescendants()) do
+    if (d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("TextBox"))
+       and d.Text and d.Text:lower():find(q,1,true) then match=true break end
+   end
+  end
+  row.Visible=match
+ end
+end)
+
+-- ============================================================
+-- FLOAT BUTTON + PLAY BUTTON
+-- ============================================================
 local floatBtn=mk("TextButton",{
  Size=UDim2.fromOffset(72,42),Position=UDim2.fromOffset(16,16),
  BackgroundColor3=COL.bg,BorderSizePixel=0,Text="MBOT",
  TextColor3=COL.accent,TextSize=12,Font=Enum.Font.GothamBold,
- Visible=false,AutoButtonColor=false
+ Visible=true,AutoButtonColor=false
 },gui)
-corner(floatBtn,10)
-stroke(floatBtn,COL.accent,1,0.3)
-registerScale(floatBtn)
+corner(floatBtn,10) stroke(floatBtn,COL.accent,1,0.3) AddBounce(floatBtn)
+floatBtn.MouseButton1Click:Connect(function()
+ PlayUISound(UI_SOUND_IDS.Navigation)
+ win.Visible=true
+ floatBtn.Visible=false
+ AcquireUIBlur()
+end)
 
--- Play button
 local playBtn=mk("TextButton",{
  Size=UDim2.fromOffset(118,42),Position=UDim2.fromOffset(16,66),
  BackgroundColor3=COL.accentD,BorderSizePixel=0,Text="Play Best",
  TextColor3=Color3.fromRGB(255,255,255),TextSize=12,
- Font=Enum.Font.GothamBold,AutoButtonColor=false
+ Font=Enum.Font.GothamBold,AutoButtonColor=false,Visible=false
 },gui)
 corner(playBtn,10)
 mk("UIGradient",{Color=ColorSequence.new(COL.accentD,COL.accent),Rotation=90},playBtn)
-registerScale(playBtn)
+AddBounce(playBtn)
 playBtn.MouseButton1Click:Connect(function()
  local s=S.session
- if not s or s.over or not checkMyTurn(s) then
-  showToast("Not your turn","warn",1.5)
-  return
- end
+ if not s or s.over or not checkMyTurn(s) then showToast("Not your turn","warn",1.5) return end
  local u=(CFG.Mode=="Grandmaster" and S.gmUci) or S.bestUci
- if not u or not isLegalMove(s,u) then
-  showToast("No legal move ready","warn",1.5)
-  return
- end
- S.pendingMove=u
- S.pendingSan=toSan(S.fen,u)
- S.pendingFen=S.fen
- S.pendingSession=s
- S.pendingAuto=false
- S.pendingAt=os.clock()
+ if not u or not isLegalMove(s,u) then showToast("No legal move ready","warn",1.5) return end
+ S.pendingMove=u S.pendingSan=toSan(S.fen,u) S.pendingFen=S.fen
+ S.pendingSession=s S.pendingAuto=false S.pendingAt=os.clock()
  showToast("Move: "..(S.pendingSan or u),"success",1.2)
 end)
 
 -- ============================================================
--- INFO PANEL + GRAPH
+-- INFO PANEL
 -- ============================================================
-local infoGui=mk("ScreenGui",{
- Name="MBOT_INFO_V91",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=99
-},pg)
+local infoGui=mk("ScreenGui",{Name="MBOT_INFO_V101",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=99},pg)
 local info=mk("Frame",{
  Size=UDim2.fromOffset(320,300),Position=UDim2.fromOffset(16,470),
  BackgroundColor3=COL.bg,BorderSizePixel=0,Active=true
 },infoGui)
-corner(info,10)
-registerScale(info)
-stroke(info,COL.stroke,1,0.3)
-local infoGrad=mk("UIGradient",{
- Rotation=90,Color=ColorSequence.new(COL.gradTop,COL.gradBot)
-},info)
+corner(info,10) stroke(info,COL.stroke,1,0.3)
+local infoGrad=mk("UIGradient",{Rotation=90,Color=ColorSequence.new(COL.gradTop,COL.gradBot)},info)
 
--- eval bar
 local evalTrack=mk("Frame",{
  Size=UDim2.fromOffset(8,280),Position=UDim2.fromOffset(8,10),
- BackgroundColor3=Color3.fromRGB(36,36,40),BorderSizePixel=0,
- ClipsDescendants=true
+ BackgroundColor3=Color3.fromRGB(36,36,40),BorderSizePixel=0,ClipsDescendants=true
 },info)
 corner(evalTrack,5)
 local evalFill=mk("Frame",{
@@ -2513,22 +2514,16 @@ local evalFill=mk("Frame",{
 },evalTrack)
 corner(evalFill,5)
 
--- eval graph
 local graphFrame=mk("Frame",{
  Size=UDim2.fromOffset(0,50),Position=UDim2.fromOffset(24,244),
- BackgroundColor3=Color3.fromRGB(24,28,38),BorderSizePixel=0,
- Visible=CFG.ShowEvalGraph
+ BackgroundColor3=Color3.fromRGB(24,28,38),BorderSizePixel=0,Visible=CFG.ShowEvalGraph
 },info)
-corner(graphFrame,6)
-stroke(graphFrame,COL.stroke,1,0.5)
+corner(graphFrame,6) stroke(graphFrame,COL.stroke,1,0.5)
 local graphBars={}
 for i=1,20 do
  local bar=mk("Frame",{
-  Size=UDim2.new(0,0,0.5,0),
-  Position=UDim2.new(0,0,0.5,0),
-  BackgroundColor3=COL.good,BorderSizePixel=0,
-  AnchorPoint=Vector2.new(0,0.5),
-  Visible=false
+  Size=UDim2.new(0,0,0.5,0),Position=UDim2.new(0,0,0.5,0),
+  BackgroundColor3=COL.good,BorderSizePixel=0,AnchorPoint=Vector2.new(0,0.5),Visible=false
  },graphFrame)
  graphBars[i]=bar
 end
@@ -2540,33 +2535,16 @@ local infoLbl=mk("TextLabel",{
  TextYAlignment=Enum.TextYAlignment.Top,TextWrapped=true
 },info)
 
-hideBtn.MouseButton1Click:Connect(function()
- panel.Visible=false
- floatBtn.Visible=true
- closeDropdown()
-end)
-floatBtn.MouseButton1Click:Connect(function()
- panel.Visible=true
- floatBtn.Visible=false
-end)
-
-makeDrag(panel,header)
-makeDrag(info,info)
-makeDrag(floatBtn,floatBtn)
-makeDrag(playBtn,playBtn)
+MakeDraggable(info,info)
 
 local viewportConn,cameraConn
 local function refreshScale()
- UISCALE=calcScale()
- for _,obj in ipairs(scaleObjects) do
-  if obj and obj.Parent then obj.Scale=UISCALE end
- end
  local cam=workspace.CurrentCamera
  local vp=cam and cam.ViewportSize or Vector2.new(1280,720)
- local infoHeight=300*UISCALE
+ local infoHeight=300
  if vp.X>=700 then
-  local infoX=math.floor(16+320*UISCALE+12)
-  info.Position=UDim2.fromOffset(infoX,16)
+  local infoX=math.floor(16+WIN_W+12)
+  info.Position=UDim2.fromOffset(math.min(infoX,math.max(8,vp.X-340)),16)
  else
   info.Position=UDim2.new(0,8,1,-math.floor(infoHeight+8))
  end
@@ -2589,23 +2567,26 @@ local serviceConnections={}
 serviceConnections[#serviceConnections+1]=U.InputBegan:Connect(function(input,gp)
  if CFG.PersistArrows and (input.UserInputType==Enum.UserInputType.Touch
     or input.UserInputType==Enum.UserInputType.MouseButton1) then
-  task.defer(function()
-   if CFG.Hint and S.isMyTurn and S.fen then pcall(renderHintLayers,false) end
+  task.delay(0.05,function()
+   if CFG.Hint and S.isMyTurn and S.fen and (S.bestUci or S.gmUci) then
+    pcall(renderHintLayers,true)
+   end
+  end)
+  task.delay(0.18,function()
+   if CFG.Hint and S.isMyTurn and S.fen and (S.bestUci or S.gmUci) then
+    pcall(renderHintLayers,true)
+   end
   end)
  end
  if gp or not CFG.HotkeyEnabled then return end
  if input.KeyCode==Enum.KeyCode.RightControl then
-  CFG.AutoPlay=false
-  CFG.Hint=false
+  CFG.AutoPlay=false CFG.Hint=false
   S.pendingMove=nil S.pendingSession=nil S.pendingAuto=false
-  clearHintVisual()
-  clearLastMove()
-  closeDropdown()
-  refreshUI()
+  clearHintVisual() clearLastMove() closeDropdown() refreshUI()
   showToast("Emergency stop","warn",1.5)
  elseif input.KeyCode==Enum.KeyCode.RightShift then
-  panel.Visible=not panel.Visible
-  floatBtn.Visible=not panel.Visible
+  win.Visible=not win.Visible
+  floatBtn.Visible=not win.Visible
   info.Visible=CFG.ShowInfo
  elseif input.KeyCode==Enum.KeyCode.H then
   CFG.Hint=not CFG.Hint
@@ -2619,21 +2600,14 @@ serviceConnections[#serviceConnections+1]=U.InputBegan:Connect(function(input,gp
   local pgn=exportPGN()
   if pgn then
    local copied=false
-   if type(setclipboard)=="function" then
-    copied=pcall(setclipboard,pgn)
-   end
-   if type(writefile)=="function" then
-    pcall(writefile,"mbot_pgn_"..tostring(os.time())..".pgn",pgn)
-   end
+   if type(setclipboard)=="function" then copied=pcall(setclipboard,pgn) end
+   if type(writefile)=="function" then pcall(writefile,"mbot_pgn_"..tostring(os.time())..".pgn",pgn) end
    showToast("PGN "..(copied and "copied" or "saved to file"),"success",1.5)
-  else
-   showToast("No PGN data","warn",1.5)
-  end
+  else showToast("No PGN data","warn",1.5) end
  elseif input.KeyCode==Enum.KeyCode.G then
   CFG.Mode=(CFG.Mode=="Engine") and "Grandmaster" or "Engine"
   if updateGrandmasterChoice and S.fen then updateGrandmasterChoice(S.fen) end
-  renderHintLayers(true)
-  refreshUI()
+  renderHintLayers(true) refreshUI()
   showToast("Mode: "..CFG.Mode,"info",1.2)
  end
 end)
@@ -2651,29 +2625,21 @@ local function updateInfo()
  elseif S.commitBlockedFen==S.fen then statusTxt="AUTO PLAY BLOCKED"
  elseif CFG.AutoPlay then statusTxt="AUTO PLAY READY"
  else statusTxt="READY" end
-
  local bestText="—"
- if S.bestUci then
-  bestText=(S.bestSan or S.bestUci).."  ["..S.bestUci.."]  "..evalText(S.bestResult)
- end
+ if S.bestUci then bestText=(S.bestSan or S.bestUci).."  ["..S.bestUci.."]  "..evalText(S.bestResult) end
  local gmText="—"
- if S.gmUci then
-  gmText=(toSan(S.fen,S.gmUci) or S.gmUci).."  ["..S.gmUci.."]"
- end
+ if S.gmUci then gmText=(toSan(S.fen,S.gmUci) or S.gmUci).."  ["..S.gmUci.."]" end
  local gmGapText=S.gmGap and string.format("%.1fcp",S.gmGap) or "—"
  local positionFeatures=evaluateStrategicFen(S.fen)
  local phaseText=positionFeatures and positionFeatures.phase or "—"
  local pvParts={}
  for i=2,math.min(#S.pvCandidates,CFG.PVCount) do
   local item=S.pvCandidates[i]
-  pvParts[#pvParts+1]=(item.san or item.uci).." "
-    ..string.format("%+.1f",(item.score or 0)/100)
+  pvParts[#pvParts+1]=(item.san or item.uci).." "..string.format("%+.1f",(item.score or 0)/100)
  end
  local pvText=#pvParts>0 and table.concat(pvParts,"  ·  ") or "—"
- local nodes=(S.bestResult and tonumber(S.bestResult.nodes))
-   and tostring(S.bestResult.nodes) or "—"
- local engineTime=(S.bestResult and tonumber(S.bestResult.time))
-   and tostring(S.bestResult.time) or string.format("%.2fs",S.lastAnalysisSeconds or 0)
+ local nodes=(S.bestResult and tonumber(S.bestResult.nodes)) and tostring(S.bestResult.nodes) or "—"
+ local engineTime=(S.bestResult and tonumber(S.bestResult.time)) and tostring(S.bestResult.time) or string.format("%.2fs",S.lastAnalysisSeconds or 0)
  local positionText=tostring(S.legalMoveCount or 0).." legal moves"
  if S.legalMoveCount==1 then positionText="FORCED MOVE · 1 legal move"
  elseif S.bestResult and S.bestResult.mate and S.bestResult.mate>0 then
@@ -2682,10 +2648,7 @@ local function updateInfo()
   positionText="MATE THREAT · -M"..tostring(math.abs(S.bestResult.mate))
  end
  local lastText=S.lastPlayedSan or "—"
- if type(lastText)=="string" and lastText:find("x",1,true) then
-  lastText=lastText.."  ·  CAPTURE"
- end
- -- v9.1 material
+ if type(lastText)=="string" and lastText:find("x",1,true) then lastText=lastText.."  ·  CAPTURE" end
  local materialStr="—"
  if CFG.PieceDisplay then
   local mw,mb,md
@@ -2697,7 +2660,6 @@ local function updateInfo()
   end
   materialStr=string.format("W%d / B%d  ·  diff %+d",mw,mb,md)
  end
- -- v9.1 quality
  local qualityStr="—"
  if CFG.MoveQuality and S.lastOppMoveQuality then
   qualityStr=string.format("%s → %s  (%+dcp)",
@@ -2733,17 +2695,14 @@ local function updateInfo()
  end
  if CFG.ShowEvalGraph and #S.evalGraphData>0 then
   local last=S.evalGraphData[#S.evalGraphData]
-  lines[#lines+1]=string.format("GRAPH   %.1f%%  ·  %+.1f cp",
-   last.winPct or 50, (last.cp or 0)/100)
+  lines[#lines+1]=string.format("GRAPH   %.1f%%  ·  %+.1f cp",last.winPct or 50,(last.cp or 0)/100)
  end
  infoLbl.Text=table.concat(lines,"\n")
- statusDot.BackgroundColor3=S.thinking and COL.accent
-   or (S.isMyTurn and COL.good or COL.sub)
+ statusDot.BackgroundColor3=S.thinking and COL.accent or (S.isMyTurn and COL.good or COL.sub)
  playBtn.Visible=CFG.ShowPlayBtn
  playBtn.Text=CFG.Mode=="Grandmaster" and "Play GM Pick" or "Play Best"
  info.Visible=CFG.ShowInfo
  floatBtn.BackgroundColor3=CFG.AutoPlay and COL.accentD or COL.bg
-
  if CFG.EvalBar and S.bestResult and S.isMyTurn then
   local cp=cpOf(S.bestResult)
   local w=math.clamp(winPct(cp)/100,0.03,0.97)
@@ -2752,7 +2711,6 @@ local function updateInfo()
  else
   evalFill.Size=UDim2.fromScale(1,0.5)
  end
-
  if graphFrame then graphFrame.Visible=CFG.ShowEvalGraph end
  if CFG.ShowEvalGraph and #S.evalGraphData>0 then
   local data=S.evalGraphData
@@ -2768,12 +2726,8 @@ local function updateInfo()
      bar.Size=UDim2.new(0,math.max(2,barWidth-2),0,math.abs(pct-0.5)*graphFrame.AbsoluteSize.Y)
      bar.Position=UDim2.new(0,(i-1)*barWidth,0.5,0)
      bar.BackgroundColor3=pct>=0.5 and COL.good or COL.bad
-    else
-     bar.Visible=false
-    end
-   else
-    bar.Visible=false
-   end
+    else bar.Visible=false end
+   else bar.Visible=false end
   end
  else
   for _,bar in ipairs(graphBars) do bar.Visible=false end
@@ -2787,31 +2741,29 @@ local lastInfoRefresh=0
 local lastVisualRefresh=0
 local lastAutoAction=0
 local lastHookCheck=0
+local lastForceRender=0
 
 task.spawn(function()
  while gui.Parent do
   task.wait(0.14)
   local now=os.clock()
-  if now-lastHookCheck>=2 then
-   lastHookCheck=now
-   pcall(hookSearch)
-  end
+  if now-lastHookCheck>=2 then lastHookCheck=now pcall(hookSearch) end
   pcall(readState)
   pcall(autoPlayTick)
   pcall(processPending)
-  if now-lastAutoAction>=1 then
-   lastAutoAction=now
-   pcall(checkAutoActions)
-  end
-  if now-lastInfoRefresh>=0.5 then
-   lastInfoRefresh=now
-   pcall(updateInfo)
-  end
+  if now-lastAutoAction>=1 then lastAutoAction=now pcall(checkAutoActions) end
+  if now-lastInfoRefresh>=0.5 then lastInfoRefresh=now pcall(updateInfo) end
   local visualInterval=(U.TouchEnabled and not U.KeyboardEnabled) and 0.28 or 0.20
   if CFG.PersistArrows and now-lastVisualRefresh>=visualInterval then
    lastVisualRefresh=now
    if CFG.Hint and S.isMyTurn and S.fen and (S.bestUci or S.gmUci) then
     pcall(renderHintLayers,false)
+   end
+  end
+  if CFG.PersistArrows and now-lastForceRender>=1.0 then
+   lastForceRender=now
+   if CFG.Hint and S.isMyTurn and S.fen and (S.bestUci or S.gmUci) then
+    pcall(renderHintLayers,true)
    end
   end
  end
@@ -2827,13 +2779,11 @@ local function cleanup()
  if viewportConn then pcall(function() viewportConn:Disconnect() end) end
  if cameraConn then pcall(function() cameraConn:Disconnect() end) end
  viewportConn=nil cameraConn=nil
- for _,conn in ipairs(dragConnections) do pcall(function() conn:Disconnect() end) end
  for _,conn in ipairs(serviceConnections or {}) do pcall(function() conn:Disconnect() end) end
- table.clear(dragConnections)
  table.clear(serviceConnections)
  closeDropdown()
- clearHintVisual()
- clearLastMove()
+ clearHintVisual() clearLastMove()
+ ReleaseUIBlur()
  pcall(function() gui:Destroy() end)
  pcall(function() infoGui:Destroy() end)
  pcall(function() ddGui:Destroy() end)
@@ -2848,4 +2798,8 @@ task.spawn(function()
  cleanup()
 end)
 
-print("MBOT CHESS v9.1 aktif — material + quality + PGN export ready")
+selectPage("engine")
+win.Visible=true
+floatBtn.Visible=false
+AcquireUIBlur()
+print("MBOT CHESS v10.1 aktif — full file, ZyronX UI + v9.1 logic")
