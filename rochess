@@ -1,6 +1,6 @@
 -- ============================================================
--- MBOT CHESS v5.0
--- Anti-Flicker Hint + ELO Mimic + Dropdown UI + Last Move
+-- MBOT CHESS v6.0
+-- Stable Analysis + Multi-Hint History + Refined UI + Legacy Features
 -- ============================================================
 local P=game:GetService("Players")
 local RS=game:GetService("ReplicatedStorage")
@@ -12,7 +12,7 @@ local pl=P.LocalPlayer
 pcall(function()
  if getgenv().__MBOT_CHESS_CLEANUP then getgenv().__MBOT_CHESS_CLEANUP() end
 end)
-for _,nm in ipairs({"MBOT_CHESS_V2","MBOT_CHESS_V3","MBOT_CHESS_V4","MBOT_INFO_V2","MBOT_INFO_V3","MBOT_INFO_V4","MBOT_DROPDOWN"}) do
+for _,nm in ipairs({"MBOT_CHESS_V2","MBOT_CHESS_V3","MBOT_CHESS_V4","MBOT_CHESS_V5","MBOT_CHESS_V6","MBOT_INFO_V2","MBOT_INFO_V3","MBOT_INFO_V4","MBOT_INFO_V5","MBOT_INFO_V6","MBOT_DROPDOWN"}) do
  local pg0=pl:FindFirstChild("PlayerGui")
  if pg0 then
   local old=pg0:FindFirstChild(nm)
@@ -34,7 +34,9 @@ local CFG={
  ThinkMode=0,       -- 0 = Auto (ELO)
  OpeningName="Random",
  MinDelay=0.5,
- MaxDelay=4.0
+ MaxDelay=4.0,
+ MultiHint=true,
+ MaxHintHistory=5
 }
 
 local ELO_OPTS={800,1000,1200,1400,1600,1800,2000,2200,2400,2600,2800,3000}
@@ -195,7 +197,8 @@ local S={
  staffPresent=false,trackedSession=nil,isMyTurn=false,
  appliedFen=nil,appliedUci=nil,
  lastMoveFrom=nil,lastMoveTo=nil,
- lastPlayedSan="-"
+ lastPlayedSan="-",
+ hintHistory={}
 }
 
 local function remainMs(s)
@@ -353,21 +356,36 @@ local LAST_TO="uMBOT_last_to"
 
 local hintActive=false
 local lastHlActive=false
+local HINT_COLORS={
+ Color3.fromRGB(190,140,255),
+ Color3.fromRGB(90,190,255),
+ Color3.fromRGB(255,180,90),
+ Color3.fromRGB(100,220,160),
+ Color3.fromRGB(255,120,150)
+}
 
 local function clearHintVisual()
- if not hintActive then return end
- hintActive=false
  local b=App and App.board
- if not b then return end
- pcall(function()
-  if b.setArrow then b:setArrow(ARROW_KEY,nil) end
-  if b.setTint then
-   b:setTint(TINT_FROM,nil)
-   b:setTint(TINT_TO,nil)
-  end
- end)
+ if b then
+  pcall(function()
+   if b.setArrow then
+    b:setArrow(ARROW_KEY,nil)
+    for i=1,CFG.MaxHintHistory do b:setArrow("uMBOT_candidate_"..i,nil) end
+   end
+   if b.setTint then
+    b:setTint(TINT_FROM,nil)
+    b:setTint(TINT_TO,nil)
+    for i=1,CFG.MaxHintHistory do
+     b:setTint("uMBOT_candidate_from_"..i,nil)
+     b:setTint("uMBOT_candidate_to_"..i,nil)
+    end
+   end
+  end)
+ end
+ hintActive=false
  S.appliedUci=nil
  S.appliedFen=nil
+ S.hintHistory={}
 end
 
 local function applyHintVisual(uci,force)
@@ -387,6 +405,43 @@ local function applyHintVisual(uci,force)
  end)
  S.appliedUci=uci
  S.appliedFen=S.fen
+end
+
+-- Simpan kandidat-kandidat dari posisi yang sama. Kandidat lama tidak
+-- dihapus ketika engine memperbarui best move; semuanya dibersihkan saat FEN berubah.
+local function addHintCandidate(uci)
+ if not CFG.Hint or not CFG.MultiHint or not S.isMyTurn or S.staffPresent then return end
+ if type(uci)~="string" or #uci<4 then return end
+ for _,item in ipairs(S.hintHistory) do
+  if item.uci==uci then return end
+ end
+ local from,to=algToIdx(uci:sub(1,2)),algToIdx(uci:sub(3,4))
+ if not (from and to) then return end
+ table.insert(S.hintHistory,1,{uci=uci,from=from,to=to,at=os.clock()})
+ while #S.hintHistory>math.clamp(CFG.MaxHintHistory,1,5) do table.remove(S.hintHistory) end
+ local b=App and App.board
+ if not b or not b.setArrow then return end
+ pcall(function()
+  -- Render dari yang terlama ke terbaru supaya key/warna selalu konsisten.
+  for i=1,CFG.MaxHintHistory do
+   local item=S.hintHistory[i]
+   local key="uMBOT_candidate_"..i
+   if item then
+    local color=HINT_COLORS[((i-1)%#HINT_COLORS)+1]
+    b:setArrow(key,item.from,item.to,color,0.30)
+    if b.setTint then
+     b:setTint("uMBOT_candidate_from_"..i,item.from,color,0.72)
+     b:setTint("uMBOT_candidate_to_"..i,item.to,color,0.72)
+    end
+   else
+    b:setArrow(key,nil)
+    if b.setTint then
+     b:setTint("uMBOT_candidate_from_"..i,nil)
+     b:setTint("uMBOT_candidate_to_"..i,nil)
+    end
+   end
+  end
+ end)
 end
 
 local function clearLastMove()
@@ -481,6 +536,7 @@ local function updateBest(fen,r,forceVisual)
  if S.fen~=fen then return end
  if not forceVisual and S.bestResult and (r.depth or 0)<(S.bestDepth or 0) then return end
  local oldUci=S.bestUci
+ if oldUci and oldUci~=r.best and S.fen==fen then addHintCandidate(oldUci) end
  S.bestResult=r
  S.bestUci=r.best
  S.bestDepth=r.depth or 0
@@ -520,7 +576,7 @@ local function startAnalysis(fen,moves,force)
    local r1=analyseOnce(fen,moves,0.05,6)
    if cancelled() then return end
    if r1 then
-    updateBest(fen,r1,force or true)
+    updateBest(fen,r1,true)
    end
 
    -- Phase 2: deepening chunked
@@ -722,6 +778,12 @@ local function readState()
   S.openingChosen=nil
   S.trackedSession=nil
   S.pendingMove=nil
+  S.bestUci=nil
+  S.bestSan=nil
+  S.bestResult=nil
+  S.bestDepth=-1
+  S.hintHistory={}
+  analyzeFen=nil
   clearHintVisual()
   clearLastMove()
   return
@@ -805,7 +867,7 @@ local function corner(i,r) mk("UICorner",{CornerRadius=UDim.new(0,r)},i) end
 local function stroke(i,c,t,tr) mk("UIStroke",{Color=c or COL.stroke,Thickness=t or 1,Transparency=tr or 0.2},i) end
 
 local pg=pl:WaitForChild("PlayerGui")
-local gui=mk("ScreenGui",{Name="MBOT_CHESS_V5",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=100},pg)
+local gui=mk("ScreenGui",{Name="MBOT_CHESS_V6",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=100},pg)
 local ddGui=mk("ScreenGui",{Name="MBOT_DROPDOWN",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=200},pg)
 
 local function calcScale()
@@ -814,6 +876,12 @@ local function calcScale()
  return math.clamp(vp.X/1100,0.75,1.15)
 end
 local UISCALE=calcScale()
+local scaleObjects={}
+local function registerScale(obj)
+ local scale=mk("UIScale",{Scale=UISCALE},obj)
+ table.insert(scaleObjects,scale)
+ return scale
+end
 
 local function makeDrag(target,handle)
  local dragging=false
@@ -836,7 +904,12 @@ local function makeDrag(target,handle)
   local d=input.Position-startIn
   if math.abs(d.X)<10 and math.abs(d.Y)<10 then return end
   if os.clock()-pressAt<0.22 then return end
-  target.Position=UDim2.new(startPos.X.Scale,startPos.X.Offset+d.X,startPos.Y.Scale,startPos.Y.Offset+d.Y)
+  local cam=workspace.CurrentCamera
+  local vp=cam and cam.ViewportSize or Vector2.new(1280,720)
+  local size=target.AbsoluteSize
+  local nx=math.clamp(startPos.X.Offset+d.X,0,math.max(0,vp.X-size.X))
+  local ny=math.clamp(startPos.Y.Offset+d.Y,0,math.max(0,vp.Y-size.Y))
+  target.Position=UDim2.new(startPos.X.Scale,nx,startPos.Y.Scale,ny)
  end)
 end
 
@@ -846,7 +919,7 @@ local panel=mk("Frame",{
  BackgroundColor3=COL.bg,BorderSizePixel=0,Active=true
 },gui)
 corner(panel,12)
-mk("UIScale",{Scale=UISCALE},panel)
+registerScale(panel)
 stroke(panel,COL.stroke,1,0.3)
 mk("UIGradient",{Rotation=90,Color=ColorSequence.new(Color3.fromRGB(26,26,30),Color3.fromRGB(16,16,18))},panel)
 
@@ -857,7 +930,7 @@ mk("UIGradient",{Color=ColorSequence.new(COL.accent,COL.accentD),Rotation=45},lo
 
 mk("TextLabel",{
  Size=UDim2.new(1,-80,1,0),Position=UDim2.fromOffset(36,0),BackgroundTransparency=1,
- Text="MBOT CHESS",TextColor3=COL.text,TextSize=13,Font=Enum.Font.GothamBold,
+ Text="MBOT CHESS  /  v6.0",TextColor3=COL.text,TextSize=13,Font=Enum.Font.GothamBold,
  TextXAlignment=Enum.TextXAlignment.Left
 },header)
 
@@ -1109,12 +1182,28 @@ addToggle("LastMoveHL","Highlight Langkah Terakhir",11,function() return CFG.Las
  CFG.LastMoveHL=v
  if not v then clearLastMove() else if S.session then updateLastMoveFromUcis(S.session) end end
 end)
-addToggle("ShowInfo","Info Panel",12,function() return CFG.ShowInfo end,function(v) CFG.ShowInfo=v end)
-addToggle("ShowPlay","Tombol Play Best",13,function() return CFG.ShowPlayBtn end,function(v) CFG.ShowPlayBtn=v end)
-addToggle("AntiAFK","Anti-AFK",14,function() return CFG.AntiAFK end,function(v) CFG.AntiAFK=v end)
+addToggle("MultiHint","Riwayat Multi-Arrow",12,function() return CFG.MultiHint end,function(v)
+ CFG.MultiHint=v
+ if not v then
+  local b=App and App.board
+  if b then pcall(function()
+   for i=1,CFG.MaxHintHistory do
+    if b.setArrow then b:setArrow("uMBOT_candidate_"..i,nil) end
+    if b.setTint then
+     b:setTint("uMBOT_candidate_from_"..i,nil)
+     b:setTint("uMBOT_candidate_to_"..i,nil)
+    end
+   end
+  end) end
+  S.hintHistory={}
+ end
+end)
+addToggle("ShowInfo","Info Panel",13,function() return CFG.ShowInfo end,function(v) CFG.ShowInfo=v end)
+addToggle("ShowPlay","Tombol Play Best",14,function() return CFG.ShowPlayBtn end,function(v) CFG.ShowPlayBtn=v end)
+addToggle("AntiAFK","Anti-AFK",15,function() return CFG.AntiAFK end,function(v) CFG.AntiAFK=v end)
 
 local resetBtn=mk("TextButton",{
- Size=UDim2.new(1,-4,0,28),LayoutOrder=15,
+ Size=UDim2.new(1,-4,0,28),LayoutOrder=16,
  BackgroundColor3=Color3.fromRGB(50,30,30),BorderSizePixel=0,
  Text="Reset State",TextColor3=Color3.fromRGB(240,200,200),
  TextSize=12,Font=Enum.Font.GothamBold,AutoButtonColor=false
@@ -1146,7 +1235,7 @@ local floatBtn=mk("TextButton",{
 },gui)
 corner(floatBtn,10)
 stroke(floatBtn,COL.accent,1,0.3)
-mk("UIScale",{Scale=UISCALE},floatBtn)
+registerScale(floatBtn)
 
 local playBtn=mk("TextButton",{
  Size=UDim2.fromOffset(104,40),Position=UDim2.fromOffset(20,70),
@@ -1156,7 +1245,7 @@ local playBtn=mk("TextButton",{
 },gui)
 corner(playBtn,10)
 mk("UIGradient",{Color=ColorSequence.new(COL.accentD,COL.accent),Rotation=90},playBtn)
-mk("UIScale",{Scale=UISCALE},playBtn)
+registerScale(playBtn)
 playBtn.MouseButton1Click:Connect(function()
  local s=S.session
  if not s or s.over or not checkMyTurn(s) then return end
@@ -1169,13 +1258,13 @@ playBtn.MouseButton1Click:Connect(function()
 end)
 
 -- Info Panel
-local infoGui=mk("ScreenGui",{Name="MBOT_INFO_V5",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=99},pg)
+local infoGui=mk("ScreenGui",{Name="MBOT_INFO_V6",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=99},pg)
 local info=mk("Frame",{
  Size=UDim2.fromOffset(250,168),Position=UDim2.fromOffset(20,390),
  BackgroundColor3=COL.bg,BorderSizePixel=0,Active=true
 },infoGui)
 corner(info,10)
-mk("UIScale",{Scale=UISCALE},info)
+registerScale(info)
 stroke(info,COL.stroke,1,0.3)
 mk("UIGradient",{Rotation=90,Color=ColorSequence.new(Color3.fromRGB(26,26,30),Color3.fromRGB(16,16,18))},info)
 
@@ -1211,6 +1300,16 @@ makeDrag(panel,header)
 makeDrag(info,info)
 makeDrag(floatBtn,floatBtn)
 makeDrag(playBtn,playBtn)
+local viewportConn
+local function refreshScale()
+ UISCALE=calcScale()
+ for _,obj in ipairs(scaleObjects) do
+  if obj and obj.Parent then obj.Scale=UISCALE end
+ end
+end
+if workspace.CurrentCamera then
+ viewportConn=workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(refreshScale)
+end
 
 -- Staff detect
 local ADMINS={[8839297805]=true,[573649346]=true,[9802464822]=true}
@@ -1238,6 +1337,19 @@ local function onStaff(plr)
  end
 end
 P.PlayerAdded:Connect(function(p) task.spawn(onStaff,p) end)
+P.PlayerRemoving:Connect(function()
+ task.defer(function()
+  local found=false
+  for _,other in ipairs(P:GetPlayers()) do
+   if other~=pl and isStaff(other) then found=true break end
+  end
+  S.staffPresent=found
+  if not found then
+   -- Do not silently re-enable Auto Play or Hint; user must opt in again.
+   refreshUI()
+  end
+ end)
+end)
 for _,p in ipairs(P:GetPlayers()) do task.spawn(onStaff,p) end
 
 -- Anti-AFK
@@ -1296,11 +1408,20 @@ local function updateInfo()
   statusTxt="Mikir..."
  end
  local engName=(Vortex and S.session and S.session.kind=="bot") and "Vortex" or "Bot"
+ local candidateStr="—"
+ if #S.hintHistory>0 then
+  local parts={}
+  for i,item in ipairs(S.hintHistory) do
+   parts[#parts+1]=tostring(i)..":"..item.uci
+  end
+  candidateStr=table.concat(parts,"  ")
+ end
  local lines={
   "Status: "..statusTxt,
   "ELO Musuh: "..tostring(CFG.EnemyRating).." (d"..tostring(prof.depth).." · "..string.format("%.1fs",prof.think).." · acc "..tostring(prof.acc).."%)",
   "Opening: "..tostring(S.openingName),
   "Hint: "..hintStr,
+  "Kandidat: "..candidateStr,
   "Eval: "..evalText(S.bestResult).." (d"..tostring(S.bestDepth)..")",
   "Waktu: "..string.format("%.1fs",remain/1000),
   "Last: "..tostring(S.lastPlayedSan),
@@ -1339,6 +1460,7 @@ end)
 
 -- Cleanup
 local function cleanup()
+ if viewportConn then pcall(function() viewportConn:Disconnect() end) viewportConn=nil end
  closeDropdown()
  clearHintVisual()
  clearLastMove()
@@ -1355,4 +1477,4 @@ task.spawn(function()
  cleanup()
 end)
 
-print("MBOT CHESS v5.0 aktif — Anti-Flicker + ELO Mimic + Dropdown UI")
+print("MBOT CHESS v6.0 aktif — Stable Analysis + Multi-Hint History + Refined UI")
