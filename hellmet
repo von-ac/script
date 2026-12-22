@@ -1,316 +1,521 @@
+
 -- ============================================================
--- MBOT FINAL v6
--- Silent Aim (FireServer Hook) + ESP + Hitbox + FOV Circle
--- Target: terdekat dari laser senjata | Support PC & Mobile
+-- MBOT CHESS v1.0 — Potongan 1/3 (FIXED)
+-- Config, Opening DB, Module Cache, Hook, Util, State
 -- ============================================================
 
-local Players = game:GetService("Players")
-local RunService = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
+local P = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local U = game:GetService("UserInputService")
+local T = game:GetService("TweenService")
+local VU = game:GetService("VirtualUser")
+local pl = P.LocalPlayer
 
-local player = Players.LocalPlayer
-local camera = workspace.CurrentCamera
-
--- ===== KONFIGURASI =====
-local CONFIG = {
-    REFRESH_RATE = 0.5,
-    MAX_DISTANCE = 500,
-    GUI_HIDE_KEY_PC = Enum.KeyCode.H,
-    SILENT_TOGGLE_KEY_PC = Enum.KeyCode.X,
-    DEFAULT_HITBOX_SCALE = 1.8,
-    MIN_HITBOX_SCALE = 1.2,
-    MAX_HITBOX_SCALE = 3.5,
-    HITBOX_STEP = 0.2,
-    DEFAULT_HEAD_TRANSPARENCY = 0.5,
-    DEFAULT_ESP_TRANSPARENCY = 0.6,
-    ESP_TRANSPARENCY_MIN = 0.1,
-    ESP_TRANSPARENCY_MAX = 1.0,
-    ESP_TRANSPARENCY_STEP = 0.05,
-    DEFAULT_FOV = 120,
-    MIN_FOV = 20,
-    MAX_FOV = 360,
-    FOV_STEP = 5,
+-- ====== CONFIG ======
+local CFG = {
+    AutoPlay = false,
+    Hint = true,
+    Arrow = true,
+    EvalBar = true,
+    AntiAFK = true,
+    ShowInfo = true,
+    ShowPlayBtn = true,
+    Accuracy = 85,
+    Rating = 2500,
+    OpeningName = "Random",
+    MinDelay = 0.5,
+    MaxDelay = 4.0,
+    ThinkTime = 1.2,
+    Depth = 20,
 }
 
-local COLORS = {
-    civilian = Color3.fromRGB(0, 255, 0),
-    hostile  = Color3.fromRGB(255, 0, 0),
-    pmc      = Color3.fromRGB(255, 0, 0),
-    unknown  = Color3.fromRGB(255, 255, 255),
+local RATINGS = {1000, 1400, 1800, 2000, 2500, 3000}
+local ACCS = {50, 60, 70, 80, 85, 90, 95, 100}
+
+local OPENINGS = {
+    {name="Italian Game", color="white", moves={"e2e4","e7e5","g1f3","b8c6","f1c4"}},
+    {name="Ruy Lopez", color="white", moves={"e2e4","e7e5","g1f3","b8c6","f1b5"}},
+    {name="Scotch Game", color="white", moves={"e2e4","e7e5","g1f3","b8c6","d2d4"}},
+    {name="Vienna Game", color="white", moves={"e2e4","e7e5","b1c3"}},
+    {name="King's Gambit", color="white", moves={"e2e4","e7e5","f2f4"}},
+    {name="Queen's Gambit", color="white", moves={"d2d4","d7d5","c2c4"}},
+    {name="London System", color="white", moves={"d2d4","d7d5","c1f4"}},
+    {name="English Opening", color="white", moves={"c2c4"}},
+    {name="Alien Gambit", color="white", moves={"e2e4","c7c6","d2d4","d7d5","b1c3","d5e4","c3e4","g8f6","e4g5","h7h6","g5f7","e8f7","g1f3"}},
+    {name="Sicilian Defense", color="black", moves={"e2e4","c7c5"}},
+    {name="French Defense", color="black", moves={"e2e4","e7e6"}},
+    {name="Caro-Kann", color="black", moves={"e2e4","c7c6"}},
+    {name="King's Indian", color="black", moves={"d2d4","g8f6","c2c4","g7g6"}},
+    {name="Pirc Defense", color="black", moves={"e2e4","d7d6","d2d4","g8f6"}},
+    {name="Modern Defense", color="black", moves={"e2e4","g7g6","d2d4","f8g7"}},
+    {name="Queen's Gambit (Black)", color="black", moves={"d2d4","d7d5","c2c4"}},
+    {name="English (Black)", color="black", moves={"c2c4"}},
 }
 
-local TARGET_NAMES = {
-    civilian = true,
-    hostile = true,
-    pmc = true,
-}
-
--- ===== STATE =====
-local silentAimEnabled = true
-local hitboxEnabled = false
-local espEnabled = true
-local hitboxOnlyWhenAiming = false -- hitbox selalu aktif kalau toggle ON
-local fovCircleEnabled = true
-local hitboxScale = CONFIG.DEFAULT_HITBOX_SCALE
-local headTransparency = CONFIG.DEFAULT_HEAD_TRANSPARENCY
-local espTransparency = CONFIG.DEFAULT_ESP_TRANSPARENCY
-local fov = CONFIG.DEFAULT_FOV
-local guiVisible = true
-
-local lastUpdate = 0
-local activeTargets = {}
-local activeHighlights = {}
-local originalHeadSizes = {}
-local originalHeadTransparency = {}
-local heartbeatConn
-local oldNamecall
-
--- ===== FILTER =====
-local function isPlayerCharacter(model)
-    if Players:GetPlayerFromCharacter(model) then return true end
-    local char = player.Character
-    if char and (model == char or model:IsDescendantOf(char)) then return true end
-    if model:FindFirstChild("N2A1", true) then return true end
-    for _, v in ipairs(model:GetDescendants()) do
-        if v:IsA("ObjectValue") and v.Value == char then return true end
-    end
-    return false
+local function noiseFor(r)
+    if r >= 2500 then return 0.02, 0.00 end
+    if r >= 2000 then return 0.12, 0.01 end
+    if r >= 1800 then return 0.25, 0.03 end
+    if r >= 1400 then return 0.50, 0.06 end
+    return 0.90, 0.12
 end
 
-local function isTarget(model)
-    if not model or not model:IsA("Model") then return false end
-    if isPlayerCharacter(model) then return false end
-    local hasAnim = model:FindFirstChildOfClass("AnimationController") ~= nil
-    local hasRoot = model:FindFirstChild("HumanoidRootPart") ~= nil
-    local hasHead = model:FindFirstChild("Head") ~= nil
-    if hasAnim and hasRoot and hasHead then return true end
-    local lower = model.Name:lower()
-    for name in pairs(TARGET_NAMES) do
-        if lower:find(name) then return true end
-    end
-    return false
-end
-
-local function getTag(model)
-    local lower = model.Name:lower()
-    for name in pairs(TARGET_NAMES) do
-        if lower:find(name) then return name end
-    end
-    return "unknown"
-end
-
-local function getHead(model)
-    local head = model:FindFirstChild("Head")
-    if head and head:IsA("BasePart") then
-        local isAccessory = head:FindFirstChildOfClass("Accessory") ~= nil
-            or (head.Parent and head.Parent:IsA("Accessory"))
-        if not isAccessory then return head end
-    end
+-- ====== MODULE CACHE ======
+local function tryReq(i)
+    if not i then return nil end
+    local ok, m = pcall(require, i)
+    if ok and type(m) == "table" then return m end
     return nil
 end
 
-local function getRoot(model)
-    return model:FindFirstChild("HumanoidRootPart")
-        or model.PrimaryPart
-        or model:FindFirstChildWhichIsA("BasePart")
-end
-
-local function inRange(model)
-    local root = getRoot(model)
-    if not root then return false end
-    return (root.Position - camera.CFrame.Position).Magnitude <= CONFIG.MAX_DISTANCE
-end
-
-local function scanTargets()
-    local list = {}
-    for _, obj in ipairs(workspace:GetDescendants()) do
-        if obj:IsA("Model") and isTarget(obj) and inRange(obj) then
-            table.insert(list, obj)
-        end
-    end
-    return list
-end
-
--- ===== ESP =====
-local function applyHighlight(model)
-    local existing = activeHighlights[model]
-    if existing and existing.Parent then
-        existing.Enabled = espEnabled
-        existing.FillTransparency = espTransparency
-        existing.OutlineTransparency = espTransparency
-        return
-    end
-    local h = Instance.new("Highlight")
-    h.Name = "ESPHighlight"
-    h.Adornee = model
-    h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-    h.FillTransparency = espTransparency
-    h.OutlineTransparency = espTransparency
-    local color = COLORS[getTag(model)] or COLORS.unknown
-    h.FillColor = color
-    h.OutlineColor = color
-    h.Enabled = espEnabled
-    h.Parent = model
-    activeHighlights[model] = h
-end
-
-local function removeHighlight(model)
-    local h = activeHighlights[model]
-    if h then
-        if h.Parent then h:Destroy() end
-        activeHighlights[model] = nil
-    end
-end
-
-local function clearHighlights()
-    for model, h in pairs(activeHighlights) do
-        if h and h.Parent then h:Destroy() end
-    end
-    activeHighlights = {}
-end
-
--- ===== HITBOX =====
-local function expandHead(model)
-    local head = getHead(model)
-    if not head then return end
-    if not originalHeadSizes[head] then
-        originalHeadSizes[head] = head.Size
-    end
-    if originalHeadTransparency[head] == nil then
-        originalHeadTransparency[head] = head.Transparency
-    end
-    local orig = originalHeadSizes[head]
-    head.Size = Vector3.new(orig.X * hitboxScale, orig.Y * hitboxScale, orig.Z * hitboxScale)
-    head.Transparency = headTransparency
-end
-
-local function restoreAllHeads()
-    for head, orig in pairs(originalHeadSizes) do
-        if head and head.Parent then head.Size = orig end
-    end
-    for head, origT in pairs(originalHeadTransparency) do
-        if head and head.Parent then head.Transparency = origT end
-    end
-    originalHeadSizes = {}
-    originalHeadTransparency = {}
-end
-
--- ===== TARGET UNTUK SILENT AIM =====
--- Cari target paling dekat dari origin laser senjata
-local function getNearestTarget(origin)
-    local best, bestDist = nil, math.huge
-    for _, model in ipairs(activeTargets) do
-        local aimPart = getHead(model) or getRoot(model)
-        if aimPart then
-            local dist = (aimPart.Position - origin).Magnitude
-            if dist < bestDist then
-                bestDist = dist
-                best = aimPart
+local function gcFind(pred)
+    local found
+    pcall(function()
+        if type(getgc) ~= "function" then return end
+        for _, v in ipairs(getgc(true)) do
+            if type(v) == "table" then
+                local ok, h = pcall(pred, v)
+                if ok and h then found = v break end
             end
         end
+    end)
+    return found
+end
+
+local App = tryReq(RS:FindFirstChild("ChessClient") and RS.ChessClient:FindFirstChild("App"))
+    or gcFind(function(t) return type(rawget(t,"commitMove"))=="function" and type(rawget(t,"startBotGame"))=="function" end)
+
+local Bot = tryReq(RS:FindFirstChild("Chess") and RS.Chess:FindFirstChild("Bot"))
+    or gcFind(function(t) return type(rawget(t,"analyse"))=="function" and type(rawget(t,"bookMove"))=="function" end)
+
+local Eng = tryReq(RS:FindFirstChild("Chess") and RS.Chess:FindFirstChild("Engine"))
+    or gcFind(function(t) return type(rawget(t,"algToIndex64"))=="function" and rawget(t,"START_FEN")~=nil end)
+
+if not (App and Bot and Eng) then
+    warn("MBOT: modul game tidak ditemukan.")
+    return
+end
+
+-- ====== HOOK SEARCH ======
+local OWN = 0
+local hookedBot, hookedOrig, hookedWrapper
+local function hookSearch()
+    if hookedBot == Bot then return end
+    local orig = rawget(Bot, "onSearch")
+    if type(orig) ~= "function" then return end
+    local w = function(...) if OWN > 0 then return end return orig(...) end
+    hookedBot, hookedOrig, hookedWrapper = Bot, orig, w
+    Bot.onSearch = w
+end
+hookSearch()
+
+local function analyse(fen, moves, t, depth)
+    OWN = OWN + 1
+    local ok, r = pcall(Bot.analyse, fen, moves, t, depth)
+    OWN = OWN - 1
+    if ok and type(r) == "table" then return r end
+    return nil
+end
+
+-- ====== UTIL ======
+local PROMO = {q=5, r=4, b=3, n=2}
+
+local function algToIdx(a)
+    if type(a) ~= "string" or #a ~= 2 then return nil end
+    local f, r = string.byte(a,1)-96, string.byte(a,2)-48
+    if f<1 or f>8 or r<1 or r>8 then return nil end
+    return (r-1)*8+f
+end
+
+local function cpOf(r)
+    if not r then return 0 end
+    if r.mate then return r.mate>0 and 2000 or -2000 end
+    return math.clamp(tonumber(r.score) or 0, -2000, 2000)
+end
+
+local function winPct(cp)
+    return 50 + 50*(2/(1+math.exp(-0.00368208*cp))-1)
+end
+
+local function evalText(r)
+    if not r then return "?" end
+    if r.terminal == "checkmate" then return "#" end
+    if r.mate then return (r.mate>0 and "+M" or "-M")..math.abs(r.mate) end
+    return string.format("%+.1f", cpOf(r)/100)
+end
+
+-- ====== STATE ======
+local S = {
+    fen = nil,
+    bestUci = nil,
+    bestScore = nil,
+    bestResult = nil,
+    bestDepth = 0,
+    bestMate = nil,
+    secondScore = nil,
+    session = nil,
+    lastPlayedFen = nil,
+    pendingMove = nil,
+    pendingAt = 0,
+    thinking = false,
+    hintDrawn = nil,
+    openingName = "-",
+    openingProgress = 0,
+    openingMoves = nil,
+    openingChosen = nil,
+    staffPresent = false,
+}
+-- ============================================================
+-- MBOT CHESS v1.0 — Potongan 2/3
+-- Opening Logic, Engine Analysis, Progressive Hint, Auto Play
+-- ============================================================
+
+-- ====== OPENING LOGIC ======
+local function pickWhiteOpening()
+    local list = {}
+    for _, op in ipairs(OPENINGS) do
+        if op.color == "white" then table.insert(list, op) end
     end
-    return best
+    if #list == 0 then return nil end
+    return list[math.random(1, #list)]
 end
 
--- Cek apakah target dalam FOV (sudut dari lookVector kamera)
-local function inFOV(origin, part)
-    local camPos = camera.CFrame.Position
-    local look = camera.CFrame.LookVector
-    local dir = (part.Position - camPos)
-    if dir.Magnitude < 0.01 then return true end
-    local angle = math.deg(math.acos(math.clamp(dir.Unit:Dot(look), -1, 1)))
-    return angle <= fov / 2
+local function pickBlackResponse(firstMove)
+    if not firstMove then return nil end
+    local list = {}
+    for _, op in ipairs(OPENINGS) do
+        if op.color == "black" and op.moves[1] == firstMove then
+            table.insert(list, op)
+        end
+    end
+    if #list == 0 then return nil end
+    return list[math.random(1, #list)]
 end
 
-local function redirectVector(origin, currentVec)
-    if not silentAimEnabled then return currentVec end
-    local target = getNearestTarget(origin)
-    if not target then return currentVec end
-    if not inFOV(origin, target) then return currentVec end
-    local newDir = target.Position - origin
-    if newDir.Magnitude < 0.01 then return currentVec end
-    return newDir.Unit
-end
+local function openingMoveFor(session, ply)
+    -- Tentukan langkah book untuk ply berikutnya, berdasarkan CFG.OpeningName
+    if not session then return nil end
+    local myColor = session.myColor
+    if not myColor then return nil end
 
--- ===== HOOK FIRESERVER =====
-local okHook, hookErr = pcall(function()
-    oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
-        local method = getnamecallmethod()
-        if method == "FireServer" then
-            local ok, isRemote = pcall(function()
-                return self:IsA("RemoteEvent")
-            end)
-            if ok and isRemote then
-                local okName, name = pcall(function() return self.Name end)
-                name = name or ""
-
-                if name == "Shot" then
-                    local origin, dir = ...
-                    if typeof(origin) == "Vector3" and typeof(dir) == "Vector3" then
-                        local newDir = redirectVector(origin, dir)
-                        return oldNamecall(self, origin, newDir)
-                    end
-                elseif name == "GunFire" then
-                    local weapon, origin, dirTable, data, timestamp = ...
-                    if typeof(origin) == "Vector3" and typeof(dirTable) == "table" then
-                        local currentDir = Vector3.new(
-                            tonumber(dirTable[1]) or 0,
-                            tonumber(dirTable[2]) or 0,
-                            tonumber(dirTable[3]) or 0
-                        )
-                        local newDir = redirectVector(origin, currentDir)
-                        local newTable = { newDir.X, newDir.Y, newDir.Z }
-                        return oldNamecall(self, weapon, origin, newTable, data, timestamp)
-                    end
+    -- Pilih opening jika belum ada
+    if not S.openingChosen then
+        if CFG.OpeningName == "Random" then
+            if myColor == 1 then
+                S.openingChosen = pickWhiteOpening()
+            else
+                local firstMove = session.ucis and session.ucis[1]
+                S.openingChosen = pickBlackResponse(firstMove)
+            end
+        else
+            for _, op in ipairs(OPENINGS) do
+                if op.name == CFG.OpeningName then
+                    S.openingChosen = op
+                    break
                 end
             end
         end
-        return oldNamecall(self, ...)
+        if S.openingChosen then
+            S.openingName = S.openingChosen.name
+            S.openingProgress = 0
+        else
+            S.openingName = "-"
+            return nil
+        end
+    end
+
+    local op = S.openingChosen
+    if not op then return nil end
+
+    -- Cek apakah masih book move: cocokkan riwayat uci dengan op.moves
+    local ucis = session.ucis or {}
+    local ok = true
+    for i = 1, #ucis do
+        if op.moves[i] ~= ucis[i] then
+            ok = false
+            break
+        end
+    end
+    if not ok then
+        -- Lawan menyimpang: opening dianggap selesai
+        S.openingName = "-"
+        return nil
+    end
+
+    -- Cek giliran kita
+    local nextIdx = #ucis + 1
+    if nextIdx > #op.moves then return nil end
+
+    -- Cek apakah langkah ini milik kita (putih = ply ganjil, hitam = genap)
+    local isWhiteMove = (nextIdx % 2 == 1)
+    local weAreWhite = (myColor == 1)
+    if isWhiteMove ~= weAreWhite then return nil end
+
+    return op.moves[nextIdx]
+end
+
+-- ====== SAFE DELAY (ADAPTIF) ======
+local function computeMoveDelay(res, isBookMove, remainMs)
+    -- Posisi jelas -> 0 detik
+    if isBookMove then return 0 end
+    if res and res.mate then return 0 end
+
+    -- Cek jumlah langkah legal
+    local legalCount = 99
+    pcall(function()
+        local s = S.session
+        if s and s.engine and s.engine.legalMoves then
+            local ok, m = pcall(function() return s.engine:legalMoves() end)
+            if ok and type(m) == "table" then legalCount = #m end
+        end
     end)
-end)
+    if legalCount <= 1 then return 0 end
 
-if not okHook then
-    warn("HOOK GAGAL: " .. tostring(hookErr))
+    -- Clock panic
+    if remainMs and remainMs < 20000 then return 1.0 end
+
+    -- Selisih skor best vs second-best
+    local diff = 0
+    if res and S.secondScore then
+        diff = math.abs(cpOf(res) - S.secondScore)
+    end
+    if diff >= 100 then return 0 end
+
+    -- Ambigu: delay manusiawi
+    return CFG.MinDelay + math.random() * (CFG.MaxDelay - CFG.MinDelay)
 end
 
--- ===== REFRESH =====
-local function refresh()
-    activeTargets = scanTargets()
+-- ====== PLAY MOVE (COMMIT) ======
+local playingMove = false
+local function playMove(session, uci)
+    if playingMove then return false end
+    if not session or session.over then return false end
+    if type(uci) ~= "string" then return false end
+    local from, to = algToIdx(uci:sub(1,2)), algToIdx(uci:sub(3,4))
+    if not (from and to) then return false end
+    local promo = PROMO[uci:sub(5,5)] or 0
 
-    if espEnabled then
-        for _, model in ipairs(activeTargets) do
-            applyHighlight(model)
+    playingMove = true
+    local ok = false
+    pcall(function()
+        local b = App and App.board
+        if b and b.commit then
+            ok = pcall(function() b:commit(from, to, promo, false) end)
         end
-        for model, _ in pairs(activeHighlights) do
-            if not table.find(activeTargets, model) then
-                removeHighlight(model)
+        if not ok and App and App.onBoardMove then
+            ok = pcall(App.onBoardMove, from, to, promo, false)
+        end
+    end)
+    playingMove = false
+    return ok
+end
+
+-- ====== AUTO PLAY ======
+local function autoPlayTick()
+    if not CFG.AutoPlay then return end
+    if not S.session then return end
+    if S.staffPresent then return end
+    local s = S.session
+    if s.over then return end
+    if not s.isMyTurn or not s:isMyTurn() then return end
+    if s.viewPly and #s.ucis and s.viewPly ~= #s.ucis then
+        -- kalau sedang review, abaikan
+    end
+
+    local myColor = s.myColor
+    if not myColor then return end
+
+    local ucis = s.ucis or {}
+    local livePly = #ucis
+    local fen = S.fen
+
+    -- Cek book move dulu
+    local bookUci = openingMoveFor(s, livePly)
+    if bookUci then
+        -- Validasi langkah legal
+        local legal = false
+        pcall(function()
+            if s.engine and s.engine.legalMoves and s.engine.moveToUci then
+                for _, m in ipairs(s.engine:legalMoves()) do
+                    if s.engine:moveToUci(m) == bookUci then
+                        legal = true
+                        break
+                    end
+                end
             end
+        end)
+        if legal then
+            local remain = 0
+            if s.clocks and s.clockFor and s.myColor then
+                pcall(function()
+                    local ms = s:clockFor(s.myColor, workspace:GetServerTimeNow())
+                    remain = tonumber(ms) or 0
+                end)
+            end
+            if remain > 0 and remain < 20000 then
+                S.pendingMove = bookUci
+                S.pendingAt = os.clock() + 1.0
+            else
+                S.pendingMove = bookUci
+                S.pendingAt = os.clock()
+            end
+            S.lastPlayedFen = fen
+            return
         end
-    else
-        clearHighlights()
     end
 
-    local shouldExpand = hitboxEnabled and (not hitboxOnlyWhenAiming or silentAimEnabled)
-    if shouldExpand then
-        for _, model in ipairs(activeTargets) do
-            expandHead(model)
-        end
+    -- Kalau bukan book, pakai hasil analisis
+    if not S.bestUci then return end
+    if S.lastPlayedFen == fen then return end
+
+    -- Delay adaptif
+    local remain = 0
+    if s.clocks and s.clockFor and s.myColor then
+        pcall(function()
+            local ms = s:clockFor(s.myColor, workspace:GetServerTimeNow())
+            remain = tonumber(ms) or 0
+        end)
+    end
+    local delay = computeMoveDelay(S.bestResult, false, remain)
+    if delay <= 0 then
+        S.pendingMove = S.bestUci
+        S.pendingAt = os.clock()
     else
-        restoreAllHeads()
+        S.pendingMove = S.bestUci
+        S.pendingAt = os.clock() + delay
+    end
+    S.lastPlayedFen = fen
+end
+
+local function processPendingMove()
+    if not S.pendingMove then return end
+    if os.clock() < S.pendingAt then return end
+    local uci = S.pendingMove
+    S.pendingMove = nil
+    local s = S.session
+    if not s or s.over then return end
+    if not s.isMyTurn or not s:isMyTurn() then return end
+    playMove(s, uci)
+    S.bestUci = nil
+    S.hintDrawn = nil
+end
+
+-- ====== PROGRESSIVE HINT + ANALISIS ======
+local analyzing = false
+local lastAnalyzedFen = nil
+
+local function startAnalysis(fen, moves)
+    if analyzing then return end
+    if fen == lastAnalyzedFen then return end
+    lastAnalyzedFen = fen
+    analyzing = true
+    S.thinking = true
+    S.bestUci = nil
+    S.bestScore = nil
+    S.bestDepth = 0
+    S.bestMate = nil
+    S.secondScore = nil
+
+    task.spawn(function()
+        local noise, blunder = noiseFor(CFG.Rating)
+        local budget = CFG.ThinkTime
+        local depth = CFG.Depth
+        local t0 = os.clock()
+        local best = nil
+
+        while os.clock() - t0 < budget + 0.5 do
+            if S.fen ~= fen then break end
+            local remaining = budget - (os.clock() - t0)
+            if remaining <= 0 then break end
+            local r = analyse(fen, moves, math.min(0.35, remaining), depth)
+            if r then
+                if r.best and (not best or (r.depth or 0) >= (best.depth or 0)) then
+                    best = r
+                    S.bestUci = r.best
+                    S.bestScore = r.score
+                    S.bestDepth = r.depth or 0
+                    S.bestMate = r.mate
+                    if S.bestUci then
+                        drawHint(S.bestUci)
+                    end
+                end
+                if r.mate or (r.depth or 0) >= depth then break end
+            end
+            task.wait(0.05)
+        end
+
+        S.thinking = false
+        analyzing = false
+    end)
+end
+
+-- ====== READ STATE (POLL) ======
+local function readState()
+    local s = App and App.session
+    if not s then
+        S.session = nil
+        S.fen = nil
+        clearVisual()
+        return
+    end
+    S.session = s
+    local ok, fen = pcall(function() return s.engine:getFen() end)
+    if not ok or not fen then return end
+    S.fen = fen
+
+    -- Reset opening kalau game baru
+    if fen == "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1" then
+        S.openingProgress = 0
+        S.openingChosen = nil
+        S.openingName = "-"
+        S.lastPlayedFen = nil
+    end
+
+    -- Analisis hanya jika giliran kita atau hint ingin selalu aktif
+    if CFG.Hint or CFG.AutoPlay then
+        local isMine = false
+        pcall(function() isMine = s:isMyTurn() end)
+        if isMine or CFG.Hint then
+            startAnalysis(fen, s.ucis or {})
+        end
     end
 end
 
--- ===== GUI =====
-local function makeDraggable(frame, dragArea)
-    dragArea = dragArea or frame
+-- ============================================================
+-- MBOT CHESS v1.0 — Potongan 3/3
+-- UI, Info Panel, Floating, Drag, Eval Bar, Staff, Loop, Cleanup
+-- ============================================================
+
+-- ====== GUI ROOT ======
+local pg = pl:WaitForChild("PlayerGui")
+local gui = Instance.new("ScreenGui")
+gui.Name = "MBOT_CHESS"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.Parent = pg
+
+local function mk(cls, props, parent)
+    local i = Instance.new(cls)
+    for k, v in pairs(props or {}) do i[k] = v end
+    if parent then i.Parent = parent end
+    return i
+end
+local function corner(inst, r)
+    mk("UICorner", {CornerRadius = UDim.new(0, r)}, inst)
+end
+
+-- ====== ANTI-MISPRESSS DRAG ======
+local function makeDraggable(target, handle)
     local dragging = false
-    local dragStart, startPos
-    dragArea.InputBegan:Connect(function(input)
+    local pressAt = 0
+    local startPos, startInput
+    handle.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1
             or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
-            dragStart = Vector2.new(input.Position.X, input.Position.Y)
-            startPos = frame.Position
+            pressAt = os.clock()
+            startInput = input.Position
+            startPos = target.Position
             input.Changed:Connect(function()
                 if input.UserInputState == Enum.UserInputState.End then
                     dragging = false
@@ -318,318 +523,309 @@ local function makeDraggable(frame, dragArea)
             end)
         end
     end)
-    UserInputService.InputChanged:Connect(function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
-            or input.UserInputType == Enum.UserInputType.Touch) then
-            local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
-            frame.Position = UDim2.new(
-                startPos.X.Scale, startPos.X.Offset + delta.X,
-                startPos.Y.Scale, startPos.Y.Offset + delta.Y
-            )
-        end
+    U.InputChanged:Connect(function(input)
+        if not dragging then return end
+        if input.UserInputType ~= Enum.UserInputType.MouseMovement
+            and input.UserInputType ~= Enum.UserInputType.Touch then return end
+        local d = input.Position - startInput
+        if math.abs(d.X) < 10 and math.abs(d.Y) < 10 then return end
+        if os.clock() - pressAt < 0.3 then return end
+        target.Position = UDim2.new(
+            startPos.X.Scale, startPos.X.Offset + d.X,
+            startPos.Y.Scale, startPos.Y.Offset + d.Y
+        )
     end)
 end
 
-local function buildGUI()
-    local gui = Instance.new("ScreenGui")
-    gui.Name = "MBOT_GUI"
-    gui.ResetOnSpawn = false
-    gui.IgnoreGuiInset = true
-    gui.Parent = player:WaitForChild("PlayerGui")
+-- ====== PANEL UTAMA ======
+local panel = mk("Frame", {
+    Size = UDim2.fromOffset(230, 280),
+    Position = UDim2.fromOffset(20, 20),
+    BackgroundColor3 = Color3.fromRGB(18, 18, 22),
+    BackgroundTransparency = 0.08,
+    BorderSizePixel = 0,
+    Active = true,
+}, gui)
+corner(panel, 12)
+mk("UIStroke", {Color = Color3.fromRGB(60, 60, 70), Thickness = 1, Transparency = 0.5}, panel)
 
-    -- FOV Circle (di tengah layar)
-    local fovCircle = Instance.new("Frame")
-    fovCircle.Name = "FOVCircle"
-    fovCircle.Size = UDim2.new(0, 200, 0, 200)
-    fovCircle.Position = UDim2.new(0.5, -100, 0.5, -100)
-    fovCircle.BackgroundTransparency = 1
-    fovCircle.BorderSizePixel = 0
-    fovCircle.Visible = fovCircleEnabled
-    fovCircle.Parent = gui
+local header = mk("Frame", {
+    Size = UDim2.new(1, 0, 0, 34),
+    BackgroundTransparency = 1,
+    Active = true,
+}, panel)
 
-    local fovCorner = Instance.new("UICorner")
-    fovCorner.CornerRadius = UDim.new(1, 0)
-    fovCorner.Parent = fovCircle
+mk("TextLabel", {
+    Size = UDim2.new(1, -40, 1, 0),
+    Position = UDim2.fromOffset(12, 0),
+    BackgroundTransparency = 1,
+    Text = "MBOT CHESS",
+    TextColor3 = Color3.fromRGB(230, 235, 245),
+    TextSize = 14,
+    Font = Enum.Font.GothamBold,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, header)
 
-    local fovStroke = Instance.new("UIStroke")
-    fovStroke.Color = Color3.fromRGB(0, 255, 100)
-    fovStroke.Thickness = 1.5
-    fovStroke.Transparency = 0.3
-    fovStroke.Parent = fovCircle
+local hideBtn = mk("TextButton", {
+    Size = UDim2.fromOffset(26, 26),
+    Position = UDim2.new(1, -32, 0, 4),
+    BackgroundColor3 = Color3.fromRGB(45, 45, 55),
+    BorderSizePixel = 0,
+    Text = "–",
+    TextColor3 = Color3.fromRGB(200, 200, 210),
+    TextSize = 16,
+    Font = Enum.Font.GothamBold,
+}, header)
+corner(hideBtn, 6)
 
-    local function updateFOVCircle()
-        -- radius proporsional dengan FOV
-        local radius = (fov / 120) * 120 -- baseline 120 fov = 120px radius
-        fovCircle.Size = UDim2.new(0, radius * 2, 0, radius * 2)
-        fovCircle.Position = UDim2.new(0.5, -radius, 0.5, -radius)
-        fovCircle.Visible = fovCircleEnabled
+local body = mk("ScrollingFrame", {
+    Size = UDim2.new(1, -12, 1, -42),
+    Position = UDim2.fromOffset(6, 38),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    ScrollBarThickness = 3,
+    CanvasSize = UDim2.new(0, 0, 0, 0),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+}, panel)
+mk("UIListLayout", {Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder}, body)
+
+local function mkToggle(text, order, get, set)
+    local b = mk("TextButton", {
+        Size = UDim2.new(1, -6, 0, 28), LayoutOrder = order,
+        BackgroundColor3 = Color3.fromRGB(35, 35, 42), BorderSizePixel = 0,
+        TextColor3 = Color3.fromRGB(190, 190, 200), TextSize = 12, Font = Enum.Font.Gotham,
+    }, body)
+    corner(b, 6)
+    local function paint()
+        local st = get()
+        b.Text = text .. ": " .. (st and "ON" or "OFF")
+        b.BackgroundColor3 = st and Color3.fromRGB(50, 120, 70) or Color3.fromRGB(35, 35, 42)
+        b.TextColor3 = st and Color3.fromRGB(230, 255, 230) or Color3.fromRGB(190, 190, 200)
     end
-
-    -- Panel
-    local panel = Instance.new("Frame")
-    panel.Name = "Panel"
-    panel.Size = UDim2.new(0, 170, 0, 220)
-    panel.Position = UDim2.new(0, 20, 0, 20)
-    panel.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
-    panel.BackgroundTransparency = 0.15
-    panel.BorderSizePixel = 0
-    panel.Parent = gui
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 8)
-    corner.Parent = panel
-
-    -- Header
-    local header = Instance.new("Frame")
-    header.Size = UDim2.new(1, 0, 0, 28)
-    header.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
-    header.BackgroundTransparency = 0.1
-    header.BorderSizePixel = 0
-    header.Parent = panel
-    local hc = Instance.new("UICorner")
-    hc.CornerRadius = UDim.new(0, 8)
-    hc.Parent = header
-
-    local title = Instance.new("TextLabel")
-    title.Size = UDim2.new(1, -40, 1, 0)
-    title.Position = UDim2.new(0, 8, 0, 0)
-    title.BackgroundTransparency = 1
-    title.Text = "MBOT"
-    title.TextColor3 = Color3.fromRGB(200, 200, 210)
-    title.TextSize = 14
-    title.Font = Enum.Font.GothamBold
-    title.TextXAlignment = Enum.TextXAlignment.Left
-    title.Parent = header
-
-    local hideBtn = Instance.new("TextButton")
-    hideBtn.Size = UDim2.new(0, 24, 0, 24)
-    hideBtn.Position = UDim2.new(1, -28, 0, 2)
-    hideBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
-    hideBtn.BorderSizePixel = 0
-    hideBtn.Text = "–"
-    hideBtn.TextColor3 = Color3.fromRGB(220, 220, 230)
-    hideBtn.TextSize = 16
-    hideBtn.Font = Enum.Font.GothamBold
-    hideBtn.Parent = header
-    local hbc = Instance.new("UICorner")
-    hbc.CornerRadius = UDim.new(0, 6)
-    hbc.Parent = hideBtn
-
-    -- Scroll body
-    local body = Instance.new("ScrollingFrame")
-    body.Name = "Body"
-    body.Size = UDim2.new(1, -8, 1, -36)
-    body.Position = UDim2.new(0, 4, 0, 32)
-    body.BackgroundTransparency = 1
-    body.BorderSizePixel = 0
-    body.ScrollBarThickness = 4
-    body.ScrollBarImageColor3 = Color3.fromRGB(80, 80, 100)
-    body.CanvasSize = UDim2.new(0, 0, 0, 0)
-    body.AutomaticCanvasSize = Enum.AutomaticSize.Y
-    body.Parent = panel
-
-    local layout = Instance.new("UIListLayout")
-    layout.Padding = UDim.new(0, 6)
-    layout.SortOrder = Enum.SortOrder.LayoutOrder
-    layout.Parent = body
-
-    local function makeToggle(name, order, getter, setter)
-        local btn = Instance.new("TextButton")
-        btn.Size = UDim2.new(1, -6, 0, 28)
-        btn.LayoutOrder = order
-        btn.BackgroundColor3 = Color3.fromRGB(40, 40, 50)
-        btn.BorderSizePixel = 0
-        btn.TextColor3 = Color3.fromRGB(180, 180, 190)
-        btn.TextSize = 12
-        btn.Font = Enum.Font.Gotham
-        btn.Parent = body
-        local c = Instance.new("UICorner")
-        c.CornerRadius = UDim.new(0, 6)
-        c.Parent = btn
-
-        local function refreshBtn()
-            local state = getter()
-            btn.Text = name .. ": " .. (state and "ON" or "OFF")
-            btn.BackgroundColor3 = state and Color3.fromRGB(50, 120, 70)
-                or Color3.fromRGB(40, 40, 50)
-            btn.TextColor3 = state and Color3.fromRGB(230, 255, 230)
-                or Color3.fromRGB(180, 180, 190)
-        end
-
-        btn.MouseButton1Click:Connect(function()
-            setter(not getter())
-            refreshBtn()
-        end)
-        refreshBtn()
-        return btn
-    end
-
-    makeToggle("ESP", 1,
-        function() return espEnabled end,
-        function(v) espEnabled = v; if not v then clearHighlights() end end)
-
-    makeToggle("Silent Aim", 2,
-        function() return silentAimEnabled end,
-        function(v) silentAimEnabled = v end)
-
-    makeToggle("Hitbox", 3,
-        function() return hitboxEnabled end,
-        function(v) hitboxEnabled = v; if not v then restoreAllHeads() end end)
-
-    makeToggle("FOV Circle", 4,
-        function() return fovCircleEnabled end,
-        function(v) fovCircleEnabled = v; updateFOVCircle() end end)
-
-    local function makeSlider(order, labelText, getValue, setValue, minV, maxV, step, color, isInteger)
-        local label = Instance.new("TextLabel")
-        label.Size = UDim2.new(1, -6, 0, 16)
-        label.LayoutOrder = order
-        label.BackgroundTransparency = 1
-        label.Text = labelText .. ": " .. (isInteger and tostring(math.floor(getValue())) or string.format("%.2f", getValue()))
-        label.TextColor3 = Color3.fromRGB(180, 180, 190)
-        label.TextSize = 11
-        label.Font = Enum.Font.Gotham
-        label.TextXAlignment = Enum.TextXAlignment.Left
-        label.Parent = body
-
-        local slider = Instance.new("TextButton")
-        slider.Size = UDim2.new(1, -6, 0, 18)
-        slider.LayoutOrder = order + 0.5
-        slider.BackgroundColor3 = Color3.fromRGB(50, 50, 60)
-        slider.BorderSizePixel = 0
-        slider.Text = ""
-        slider.Parent = body
-        local sc = Instance.new("UICorner")
-        sc.CornerRadius = UDim.new(0, 6)
-        sc.Parent = slider
-
-        local fill = Instance.new("Frame")
-        local initRatio = (getValue() - minV) / (maxV - minV)
-        fill.Size = UDim2.new(math.clamp(initRatio, 0, 1), 0, 1, 0)
-        fill.BackgroundColor3 = color
-        fill.BorderSizePixel = 0
-        fill.Parent = slider
-        local fc = Instance.new("UICorner")
-        fc.CornerRadius = UDim.new(0, 6)
-        fc.Parent = fill
-
-        local dragging = false
-        local function update(input)
-            local abs = slider.AbsolutePosition
-            local size = slider.AbsoluteSize
-            local x = math.clamp((input.Position.X - abs.X) / size.X, 0, 1)
-            local val = minV + (maxV - minV) * x
-            val = math.floor(val / step + 0.5) * step
-            setValue(val)
-            fill.Size = UDim2.new(x, 0, 1, 0)
-            label.Text = labelText .. ": " .. (isInteger and tostring(math.floor(val)) or string.format("%.2f", val))
-        end
-
-        slider.InputBegan:Connect(function(input)
-            if input.UserInputType == Enum.UserInputType.MouseButton1
-                or input.UserInputType == Enum.UserInputType.Touch then
-                dragging = true
-                update(input)
-            end
-        end)
-
-        UserInputService.InputChanged:Connect(function(input)
-            if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
-                or input.UserInputType == Enum.UserInputType.Touch) then
-                update(input)
-            end
-        end)
-
-        UserInputService.InputEnded:Connect(function(input)
-            if input.UserInputType == Enum.UserInputType.MouseButton1
-                or input.UserInputType == Enum.UserInputType.Touch then
-                dragging = false
-            end
-        end)
-
-        return {label = label, slider = slider, fill = fill}
-    end
-
-    makeSlider(5, "FOV",
-        function() return fov end,
-        function(v) fov = v; updateFOVCircle() end,
-        CONFIG.MIN_FOV, CONFIG.MAX_FOV, CONFIG.FOV_STEP,
-        Color3.fromRGB(100, 180, 100), true)
-
-    makeSlider(7, "Hitbox Size",
-        function() return hitboxScale end,
-        function(v) hitboxScale = v end,
-        CONFIG.MIN_HITBOX_SCALE, CONFIG.MAX_HITBOX_SCALE, CONFIG.HITBOX_STEP,
-        Color3.fromRGB(80, 140, 200))
-
-    makeSlider(9, "Head Transparency",
-        function() return headTransparency end,
-        function(v)
-            headTransparency = v
-            for head, _ in pairs(originalHeadSizes) do
-                if head and head.Parent then
-                    head.Transparency = v
-                end
-            end
-        end,
-        0, 1, 0.05,
-        Color3.fromRGB(200, 140, 80))
-
-    makeSlider(11, "ESP Transparency",
-        function() return espTransparency end,
-        function(v)
-            espTransparency = v
-            for _, h in pairs(activeHighlights) do
-                if h and h.Parent then
-                    h.FillTransparency = v
-                    h.OutlineTransparency = v
-                end
-            end
-        end,
-        CONFIG.ESP_TRANSPARENCY_MIN, CONFIG.ESP_TRANSPARENCY_MAX,
-        CONFIG.ESP_TRANSPARENCY_STEP,
-        Color3.fromRGB(140, 200, 140))
-
-    local bodyHidden = false
-    hideBtn.MouseButton1Click:Connect(function()
-        bodyHidden = not bodyHidden
-        body.Visible = not bodyHidden
-        panel.Size = bodyHidden and UDim2.new(0, 170, 0, 28)
-            or UDim2.new(0, 170, 0, 220)
-        hideBtn.Text = bodyHidden and "+" or "–"
-    end)
-
-    makeDraggable(panel, header)
-    updateFOVCircle()
-    return gui, panel, header, body, hideBtn
+    b.MouseButton1Click:Connect(function() set(not get()) paint() end)
+    paint()
+    return b
 end
 
--- ===== INIT =====
-local gui, panel, header, body, hideBtn = buildGUI()
+local function mkCycle(text, order, options, get, set, fmt)
+    local b = mk("TextButton", {
+        Size = UDim2.new(1, -6, 0, 28), LayoutOrder = order,
+        BackgroundColor3 = Color3.fromRGB(35, 35, 42), BorderSizePixel = 0,
+        TextColor3 = Color3.fromRGB(190, 190, 200), TextSize = 12, Font = Enum.Font.Gotham,
+    }, body)
+    corner(b, 6)
+    local function paint()
+        b.Text = text .. ": " .. (fmt and fmt(get()) or tostring(get()))
+    end
+    b.MouseButton1Click:Connect(function()
+        local cur = get()
+        local idx = 1
+        for i, v in ipairs(options) do if v == cur then idx = i break end end
+        idx = idx % #options + 1
+        set(options[idx]); paint()
+    end)
+    paint()
+    return b
+end
 
--- ===== MAIN LOOP =====
-heartbeatConn = RunService.Heartbeat:Connect(function()
-    if os.clock() - lastUpdate >= CONFIG.REFRESH_RATE then
-        lastUpdate = os.clock()
-        refresh()
+mkToggle("Auto Play", 1, function() return CFG.AutoPlay end, function(v) CFG.AutoPlay = v end)
+mkToggle("Hint", 2, function() return CFG.Hint end, function(v) CFG.Hint = v; if not v then clearVisual() end end)
+mkToggle("Arrow", 3, function() return CFG.Arrow end, function(v) CFG.Arrow = v end)
+mkToggle("Eval Bar", 4, function() return CFG.EvalBar end, function(v) CFG.EvalBar = v end)
+mkToggle("Anti-AFK", 5, function() return CFG.AntiAFK end, function(v) CFG.AntiAFK = v end)
+mkCycle("Accuracy", 6, ACCS, function() return CFG.Accuracy end, function(v) CFG.Accuracy = v end, function(v) return tostring(v) .. "%" end)
+mkCycle("ELO", 7, RATINGS, function() return CFG.Rating end, function(v) CFG.Rating = v end, function(v) return tostring(v) end)
+
+local openingNames = {"Random"}
+for _, op in ipairs(OPENINGS) do table.insert(openingNames, op.name) end
+mkCycle("Opening", 8, openingNames, function() return CFG.OpeningName end, function(v) CFG.OpeningName = v end)
+
+local resetBtn = mk("TextButton", {
+    Size = UDim2.new(1, -6, 0, 28), LayoutOrder = 9,
+    BackgroundColor3 = Color3.fromRGB(60, 40, 40), BorderSizePixel = 0,
+    Text = "Reset State", TextColor3 = Color3.fromRGB(240, 200, 200), TextSize = 12, Font = Enum.Font.Gotham,
+}, body)
+corner(resetBtn, 6)
+resetBtn.MouseButton1Click:Connect(function()
+    S.openingProgress = 0; S.openingMoves = nil; S.openingChosen = nil
+    S.lastPlayedFen = nil; S.bestUci = nil; S.hintDrawn = nil
+    clearVisual()
+end)
+
+mkToggle("Info Panel", 10, function() return CFG.ShowInfo end, function(v) CFG.ShowInfo = v end)
+mkToggle("Play Button", 11, function() return CFG.ShowPlayBtn end, function(v) CFG.ShowPlayBtn = v end)
+
+-- ====== PANEL INFO (FLOATING TERPISAH) ======
+local infoGui = mk("ScreenGui", {Name = "MBOT_INFO", ResetOnSpawn = false, IgnoreGuiInset = true}, pg)
+local info = mk("Frame", {
+    Size = UDim2.fromOffset(190, 110),
+    Position = UDim2.fromOffset(20, 310),
+    BackgroundColor3 = Color3.fromRGB(18, 18, 22),
+    BackgroundTransparency = 0.12, BorderSizePixel = 0, Active = true,
+}, infoGui)
+corner(info, 10)
+mk("UIStroke", {Color = Color3.fromRGB(60, 60, 70), Thickness = 1, Transparency = 0.5}, info)
+
+local infoLbl = mk("TextLabel", {
+    Size = UDim2.new(1, -16, 1, -16), Position = UDim2.fromOffset(8, 8),
+    BackgroundTransparency = 1, Text = "",
+    TextColor3 = Color3.fromRGB(210, 215, 225),
+    TextSize = 12, Font = Enum.Font.Gotham,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    TextWrapped = true,
+}, info)
+
+-- ====== TOMBOL FLOATING MBOT (muncul saat panel di-hide) ======
+local floatBtn = mk("TextButton", {
+    Size = UDim2.fromOffset(64, 40),
+    Position = UDim2.fromOffset(20, 20),
+    BackgroundColor3 = Color3.fromRGB(40, 40, 50),
+    BorderSizePixel = 0,
+    Text = "MBOT",
+    TextColor3 = Color3.fromRGB(220, 220, 230),
+    TextSize = 12,
+    Font = Enum.Font.GothamBold,
+    Visible = false,
+}, gui)
+corner(floatBtn, 8)
+
+-- ====== TOMBOL PLAY BEST (FLOATING) ======
+local playBtn = mk("TextButton", {
+    Size = UDim2.fromOffset(90, 40),
+    Position = UDim2.fromOffset(20, 70),
+    BackgroundColor3 = Color3.fromRGB(50, 120, 70),
+    BorderSizePixel = 0,
+    Text = "Play Best",
+    TextColor3 = Color3.fromRGB(230, 255, 230),
+    TextSize = 12,
+    Font = Enum.Font.GothamBold,
+}, gui)
+corner(playBtn, 8)
+
+playBtn.MouseButton1Click:Connect(function()
+    if S.bestUci and S.session then
+        S.pendingMove = S.bestUci
+        S.pendingAt = os.clock()
     end
 end)
 
--- ===== PC INPUT =====
-UserInputService.InputBegan:Connect(function(input, processed)
-    if processed then return end
-    if input.KeyCode == CONFIG.SILENT_TOGGLE_KEY_PC then
-        silentAimEnabled = not silentAimEnabled
-        print("SILENT AIM:", silentAimEnabled and "ON" or "OFF")
-    elseif input.KeyCode == CONFIG.GUI_HIDE_KEY_PC then
-        guiVisible = not guiVisible
-        panel.Visible = guiVisible
+-- ====== EVAL BAR ======
+local evalBar = mk("Frame", {
+    Size = UDim2.fromOffset(14, 200),
+    Position = UDim2.fromOffset(10, 200),
+    BackgroundColor3 = Color3.fromRGB(40, 40, 44),
+    BorderSizePixel = 0,
+    ClipsDescendants = true,
+}, gui)
+corner(evalBar, 4)
+local evalFill = mk("Frame", {
+    Size = UDim2.fromScale(1, 0.5),
+    BackgroundColor3 = Color3.fromRGB(235, 235, 235),
+    BorderSizePixel = 0,
+    AnchorPoint = Vector2.new(0, 1),
+    Position = UDim2.fromScale(0, 1),
+}, evalBar)
+
+-- ====== HIDE / SHOW PANEL ======
+hideBtn.MouseButton1Click:Connect(function()
+    panel.Visible = false
+    floatBtn.Visible = true
+end)
+floatBtn.MouseButton1Click:Connect(function()
+    panel.Visible = true
+    floatBtn.Visible = false
+end)
+
+-- ====== DRAG ======
+makeDraggable(panel, header)
+makeDraggable(info, info)
+makeDraggable(floatBtn, floatBtn)
+makeDraggable(playBtn, playBtn)
+
+-- ====== STAFF DETECT ======
+local function isStaff(plr)
+    local ids = RS:FindFirstChild("Chess") and RS.Chess:GetAttribute("ModIds")
+    if type(ids) == "string" then
+        for num in ids:gmatch("%d+") do
+            if tonumber(num) == plr.UserId then return true end
+        end
+    end
+    return false
+end
+
+local function onStaff(plr)
+    if plr == pl then return end
+    if isStaff(plr) then
+        S.staffPresent = true
+        CFG.AutoPlay = false
+        CFG.Hint = false
+        clearVisual()
+    end
+end
+
+P.PlayerAdded:Connect(function(p) task.spawn(onStaff, p) end)
+for _, p in ipairs(P:GetPlayers()) do task.spawn(onStaff, p) end
+
+-- ====== ANTI-AFK ======
+task.spawn(function()
+    while true do
+        task.wait(55)
+        if CFG.AntiAFK then
+            pcall(function()
+                VU:CaptureController()
+                VU:ClickButton2(Vector2.new())
+            end)
+        end
     end
 end)
 
--- ===== CLEANUP =====
+-- ====== UI UPDATE (THROTTLE 0.5s) ======
+local function updateInfo()
+    local remain = 0
+    if S.session and S.session.clocks and S.session.clockFor and S.session.myColor then
+        pcall(function()
+            local ms = S.session:clockFor(S.session.myColor, workspace:GetServerTimeNow())
+            remain = tonumber(ms) or 0
+        end)
+    end
+    local lines = {
+        "Status: " .. (S.thinking and "Mikir..." or "Santai"),
+        "Eval: " .. evalText(S.bestResult) .. " (d" .. tostring(S.bestDepth) .. ")",
+        "Opening: " .. tostring(S.openingName),
+        "Waktu: " .. string.format("%.1fs", remain / 1000),
+        "Staff: " .. (S.staffPresent and "ADA" or "tidak ada"),
+    }
+    infoLbl.Text = table.concat(lines, "\n")
+    if S.bestScore then
+        local cp = cpOf(S.bestResult)
+        local w = math.clamp(winPct(cp) / 100, 0.02, 0.98)
+        evalFill.Size = UDim2.fromScale(1, w)
+    end
+end
+
+task.spawn(function()
+    while gui.Parent do
+        task.wait(0.5)
+        pcall(updateInfo)
+    end
+end)
+
+-- ====== MAIN LOOP ======
+task.spawn(function()
+    while gui.Parent do
+        task.wait(0.5)
+        pcall(readState)
+        pcall(autoPlayTick)
+        pcall(processPendingMove)
+    end
+end)
+
+-- ====== CLEANUP ======
 script.Destroying:Connect(function()
-    if heartbeatConn then heartbeatConn:Disconnect() end
-    restoreAllHeads()
-    clearHighlights()
-    if gui then gui:Destroy() end
+    clearVisual()
+    pcall(function() if gui then gui:Destroy() end end)
+    pcall(function() if infoGui then infoGui:Destroy() end end)
 end)
+
+print("MBOT CHESS v1.0 aktif — Hint Progresif + Auto Play")
