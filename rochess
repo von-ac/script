@@ -475,7 +475,7 @@ local S={
  lastAnalysisSeconds=0,
  evalHistory={},
  gmUci=nil,gmExplanation="Menunggu analisis posisi.",gmScore=nil,gmGap=nil,
- pendingSession=nil,pendingAuto=false,autoCommitFailures=0,commitAwaitFen=nil,commitAwaitAt=0,commitAwaitRetries=0,commitBlockedFen=nil,
+ pendingSession=nil,pendingAuto=false,autoCommitFailures=0,commitAwaitFen=nil,commitAwaitAt=0,commitAwaitRetries=0,commitBlockedFen=nil,commitStallNotified=false,
  previousPositionEval=nil
 }
 
@@ -1143,25 +1143,19 @@ local function autoPlayTick()
  local fen=S.fen
  if not fen or S.commitBlockedFen==fen then return end
  if S.lastCommittedFen==fen then
-  if S.commitAwaitFen==fen and os.clock()-S.commitAwaitAt>1.0 then
-   if S.commitAwaitRetries>=2 then
-    if CFG.AutoPauseOnError then
-     CFG.AutoPlay=false
-     if refreshUI then refreshUI() end
-    else
-     S.commitBlockedFen=fen
-    end
-    S.pendingMove=nil
-    return
+  -- A successful local commit must never be replayed just because the server
+  -- has not reflected the new FEN yet. Wait for the position to change; if it
+  -- stalls, stop Auto Play rather than sending a duplicate move.
+  if S.commitAwaitFen==fen and os.clock()-S.commitAwaitAt>3.0 and not S.commitStallNotified then
+   S.commitStallNotified=true
+   S.commitBlockedFen=fen
+   if CFG.AutoPauseOnError then
+    CFG.AutoPlay=false
+    if refreshUI then refreshUI() end
    end
-   S.commitAwaitRetries=S.commitAwaitRetries+1
-   S.lastCommittedFen=nil
-   S.commitAwaitFen=nil
-   S.deepReady=false
-   analyzeFen=nil
-  else
-   return
+   warn("MBOT CHESS: posisi belum terkonfirmasi setelah commit; Auto Play ditahan agar tidak mengirim langkah ganda.")
   end
+  return
  end
  if S.pendingMove then
   if S.pendingFen~=fen or S.pendingSession~=s then S.pendingMove=nil else return end
@@ -1243,6 +1237,7 @@ local function processPending()
  S.lastCommittedFen=fen
  S.commitAwaitFen=fen
  S.commitAwaitAt=os.clock()
+ S.commitStallNotified=false
  S.lastPlayedSan=san or "-"
  S.pendingSan=nil
  S.pendingFen=nil
@@ -1287,7 +1282,7 @@ local function readState()
   S.pendingMove=nil
   S.pendingSession=nil S.pendingAuto=false
   S.gmUci=nil S.gmExplanation="Menunggu analisis posisi." S.gmScore=nil S.gmGap=nil
-  S.commitAwaitFen=nil S.commitAwaitRetries=0 S.lastCommittedFen=nil S.commitBlockedFen=nil
+  S.commitAwaitFen=nil S.commitAwaitRetries=0 S.lastCommittedFen=nil S.commitBlockedFen=nil S.commitStallNotified=false
   S.bestUci=nil
   S.bestSan=nil
   S.bestResult=nil
@@ -1311,7 +1306,7 @@ local function readState()
   S.bestResult=nil
   S.bestDepth=-1
   S.pendingMove=nil S.pendingSession=nil S.pendingAuto=false
-  S.lastCommittedFen=nil S.commitAwaitFen=nil S.commitAwaitRetries=0 S.commitBlockedFen=nil
+  S.lastCommittedFen=nil S.commitAwaitFen=nil S.commitAwaitRetries=0 S.commitBlockedFen=nil S.commitStallNotified=false
   S.gmUci=nil S.gmExplanation="Menunggu analisis posisi." S.gmScore=nil S.gmGap=nil
   S.pvCandidates={}
   S.hintHistory={}
@@ -1333,7 +1328,7 @@ local function readState()
   end
   S.fen=fen
   S.pendingMove=nil S.pendingSession=nil S.pendingAuto=false
-  S.commitAwaitFen=nil S.commitAwaitRetries=0 S.commitBlockedFen=nil S.lastCommittedFen=nil
+  S.commitAwaitFen=nil S.commitAwaitRetries=0 S.commitBlockedFen=nil S.lastCommittedFen=nil S.commitStallNotified=false
   S.pendingFen=nil
   analyzeFen=nil
   S.deepReady=false
@@ -1667,7 +1662,7 @@ addSection("PLAY & ENGINE",1)
 addToggle("AutoPlay","Auto Play",2,function() return CFG.AutoPlay end,function(v)
  CFG.AutoPlay=v
  if not v then S.pendingMove=nil S.pendingSession=nil S.pendingAuto=false
- else S.commitBlockedFen=nil S.commitAwaitRetries=0 end
+ else S.commitBlockedFen=nil S.commitAwaitRetries=0 S.commitStallNotified=false end
  if v and S.isMyTurn and S.fen and S.session then
   if not analyzing or analyzeFen~=S.fen then startAnalysis(S.fen,S.session.ucis or {}) end
  end
@@ -1876,6 +1871,8 @@ end
 refreshScale()
 
 -- Hotkeys
+-- Keep every long-lived connection in one local registry so cleanup is safe.
+local serviceConnections={}
 serviceConnections[#serviceConnections+1]=U.InputBegan:Connect(function(input,gp)
  if CFG.PersistArrows and (input.UserInputType==Enum.UserInputType.Touch or input.UserInputType==Enum.UserInputType.MouseButton1) then
   task.defer(function()
@@ -2011,7 +2008,7 @@ local function cleanup()
  cleaned=true
  if viewportConn then pcall(function() viewportConn:Disconnect() end) viewportConn=nil end
  for _,conn in ipairs(dragConnections) do pcall(function() conn:Disconnect() end) end
- for _,conn in ipairs(serviceConnections) do pcall(function() conn:Disconnect() end) end
+ for _,conn in ipairs(serviceConnections or {}) do pcall(function() conn:Disconnect() end) end
  table.clear(dragConnections)
  table.clear(serviceConnections)
  closeDropdown()
