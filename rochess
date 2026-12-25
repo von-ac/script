@@ -1,8 +1,6 @@
 -- ============================================================
--- MBOT CHESS v12.1
--- Modularized: setiap fungsi <200 locals (Luau limit fix)
--- Validator, Persistence, ECO80, Tablebase, GM 2.0,
--- Confidence, Card Dashboard, Arrow debounce, Classification
+-- MBOT CHESS v12.2
+-- Fix: off-screen persist, forward-ref tables, init diagnostics
 -- ============================================================
 local P=game:GetService("Players")
 local RS=game:GetService("ReplicatedStorage")
@@ -20,12 +18,12 @@ for _,nm in ipairs({
  "MBOT_CHESS_V2","MBOT_CHESS_V3","MBOT_CHESS_V4","MBOT_CHESS_V5",
  "MBOT_CHESS_V6","MBOT_CHESS_V7","MBOT_CHESS_V8","MBOT_CHESS_V9",
  "MBOT_CHESS_V91","MBOT_CHESS_V10","MBOT_CHESS_V101","MBOT_CHESS_V102","MBOT_CHESS_V103",
- "MBOT_CHESS_V110","MBOT_CHESS_V12","MBOT_CHESS_V121",
+ "MBOT_CHESS_V110","MBOT_CHESS_V12","MBOT_CHESS_V121","MBOT_CHESS_V122",
  "MBOT_INFO_V2","MBOT_INFO_V3","MBOT_INFO_V4","MBOT_INFO_V5",
  "MBOT_INFO_V6","MBOT_INFO_V7","MBOT_INFO_V8","MBOT_INFO_V9","MBOT_INFO_V91",
  "MBOT_INFO_V10","MBOT_INFO_V101","MBOT_INFO_V102","MBOT_INFO_V103",
- "MBOT_INFO_V110","MBOT_INFO_V12","MBOT_INFO_V121",
- "MBOT_DROPDOWN","MBOT_TOAST","MBOT_GRAPH"
+ "MBOT_INFO_V110","MBOT_INFO_V12","MBOT_INFO_V121","MBOT_INFO_V122",
+ "MBOT_DROPDOWN","MBOT_TOAST","MBOT_GRAPH","MBOT_ERR_V122"
 }) do
  local pg0=pl:FindFirstChild("PlayerGui")
  if pg0 then
@@ -58,9 +56,6 @@ local MODE_OPTS={"Engine","Grandmaster"}
 local GM_PROFILES={"Universal GM","Positional Master","Tactical Genius","Attacking GM","Defensive Master","Endgame Virtuoso","Creative Genius"}
 local THEME_OPTS={"Midnight","Carbon","Forest","Royal","Ember"}
 
--- ============================================================
--- ECO 80 OPENINGS
--- ============================================================
 local OPENINGS={
  {eco="A00",name="Grob Opening",color="white",moves={"g2g4"}},
  {eco="A00",name="Sokolsky Opening",color="white",moves={"b2b4"}},
@@ -147,9 +142,6 @@ local OPENINGS={
  {eco="E90",name="KID Normal",color="black",moves={"d2d4","g8f6","c2c4","g7g6","b1c3","f8g7","e2e4","d7d6","g1f3"}},
 }
 
--- ============================================================
--- THEMES
--- ============================================================
 local THEMES={
  Midnight={bg=Color3.fromRGB(11,15,24),card=Color3.fromRGB(20,27,40),stroke=Color3.fromRGB(44,57,78),accent=Color3.fromRGB(92,198,255),accentD=Color3.fromRGB(48,125,210),text=Color3.fromRGB(235,243,252),sub=Color3.fromRGB(145,163,185),togOff=Color3.fromRGB(31,41,57),bad=Color3.fromRGB(255,104,122),good=Color3.fromRGB(92,224,169),warn=Color3.fromRGB(255,200,90),ddBG=Color3.fromRGB(17,24,36),ddHover=Color3.fromRGB(35,49,68),gradTop=Color3.fromRGB(26,26,30),gradBot=Color3.fromRGB(16,16,18)},
  Carbon={bg=Color3.fromRGB(18,18,20),card=Color3.fromRGB(28,28,32),stroke=Color3.fromRGB(52,52,58),accent=Color3.fromRGB(220,220,225),accentD=Color3.fromRGB(120,120,128),text=Color3.fromRGB(240,240,245),sub=Color3.fromRGB(160,160,170),togOff=Color3.fromRGB(40,40,46),bad=Color3.fromRGB(255,110,110),good=Color3.fromRGB(130,220,150),warn=Color3.fromRGB(255,210,100),ddBG=Color3.fromRGB(24,24,28),ddHover=Color3.fromRGB(44,44,52),gradTop=Color3.fromRGB(30,30,34),gradBot=Color3.fromRGB(18,18,22)},
@@ -171,7 +163,7 @@ local MOVE_CLASSES={
 }
 
 -- ============================================================
--- CORE REFS & STATE
+-- CORE TABLES (forward declared)
 -- ============================================================
 local Log={entries={},max=300}
 local function log(level,sub,msg)
@@ -186,32 +178,29 @@ if type(getgenv)=="function" then getgenv().__MBOT_LOG=Log end
 
 local Ref={
  win=nil,info=nil,floatBtn=nil,playBtn=nil,hideAllBtn=nil,
- uiHidden=false,gui=nil,ddGui=nil,toastGui=nil,
+ uiHidden=false,gui=nil,ddGui=nil,toastGui=nil,infoGui=nil,statusDot=nil,
  pages={},navButtons={},cards={},toggles={},dropdowns={},
- closeDropdown=nil,refreshUI=nil,
+ searchBox=nil,sidebar=nil,content=nil,selectPage=nil,
+ refreshUI=nil,closeDropdown=nil,resetLayout=nil,refreshViewport=nil,
 }
-local S={
- fen=nil,bestUci=nil,bestSan=nil,bestResult=nil,bestDepth=-1,
- session=nil,pendingMove=nil,pendingSan=nil,pendingFen=nil,pendingAt=0,
- lastCommittedFen=nil,thinking=false,deepReady=false,
- openingName="menunggu",openingChosen=nil,openingDeviation=false,openingEco=nil,openingDeviationAt=0,
- trackedSession=nil,isMyTurn=false,
- appliedFen=nil,appliedUci=nil,appliedGmUci=nil,appliedBoard=nil,
- lastPlayedSan="-",hintHistory={},pvCandidates={},legalMoveCount=0,
- analysisRuns=0,lastAnalysisSeconds=0,evalHistory={},
- gmUci=nil,gmExplanation="Menunggu analisis posisi.",gmScore=nil,gmGap=nil,gmBreakdown=nil,
- gmPlans=nil,gmRisk=nil,gmApproach=nil,gmApproachColor=nil,
- pendingSession=nil,pendingAuto=false,autoCommitFailures=0,
- commitAwaitFen=nil,commitAwaitAt=0,commitAwaitRetries=0,
- commitBlockedFen=nil,commitStallNotified=false,
- previousPositionEval=nil,lastEvalCp=0,lastEvalWinPct=50,evalGraphData={},
- autoResignFired=false,autoDrawFired=false,lastOpponentMoveSan=nil,lastOpponentMoveAt=0,
- gameStartedAt=os.clock(),movesPlayed=0,materialWhite=0,materialBlack=0,materialDiff=0,
- lastOppMoveQuality=nil,lastOppMoveQualityColor=nil,lastOppMoveDelta=0,
- lastOppMoveQualitySan=nil,lastOppMoveQualityAt=0,pgnArchive={},moveHistory={},
- lastMicroAnalysis=nil,lastMicroFen=nil,pendingOppClassify=nil,
- deferredRender=false,confidenceHistory={},confidence=0,tablebase=nil,
-}
+local S
+local FEN={}
+local GM={}
+local TB={cache={},inflight={}}
+local Arrow={}
+local Engine={legalCache={s=nil,fen=nil,list=nil},playing=false,searchGen=0,analyzing=false,analyzeFen=nil}
+local Book={}
+local Auto={}
+local PGN={}
+local Validator={}
+local Persist={}
+local UI={activeScale=1,blur=nil,blurUsers=0}
+local Comp={}
+local activeDropdownFrame,activeDropdownOverlay=nil,nil
+Ref.closeDropdown=function()
+ if activeDropdownOverlay then pcall(function() activeDropdownOverlay:Destroy() end) activeDropdownOverlay=nil end
+ if activeDropdownFrame then pcall(function() activeDropdownFrame:Destroy() end) activeDropdownFrame=nil end
+end
 
 -- ============================================================
 -- JSON & VALIDATOR
@@ -225,7 +214,6 @@ local function jsonDecode(s)
  return ok and t or nil
 end
 
-local Validator={}
 function Validator.checkFen(fen)
  if type(fen)~="string" or #fen<10 then return false,"fen malformed" end
  return true
@@ -259,18 +247,19 @@ function Validator.checkArrow(uci,fen)
  local pos=FEN.parse(fen)
  if not pos then return false,"parse failed" end
  if type(FEN.sq)~="function" then return false,"indexer missing" end
- local ok1=FEN.sq(uci:sub(1,2))
- local ok2=FEN.sq(uci:sub(3,4))
- if not (ok1 and ok2) then return false,"square invalid" end
+ if not (FEN.sq(uci:sub(1,2)) and FEN.sq(uci:sub(3,4))) then return false,"square invalid" end
  return true
 end
 if type(getgenv)=="function" then getgenv().__MBOT_VALIDATOR=Validator end
 
 -- ============================================================
--- PERSISTENCE
+-- PERSISTENCE (bounds-checked)
 -- ============================================================
 local PERSIST_FILE="mbot_chess_v12.json"
-local Persist={}
+local function viewportSize()
+ local cam=workspace.CurrentCamera
+ return cam and cam.ViewportSize or Vector2.new(1280,720)
+end
 function Persist.save()
  if not CFG.PersistenceEnabled then return end
  if type(writefile)~="function" then return end
@@ -296,16 +285,28 @@ function Persist.load()
  if not ok or type(data)~="string" then return end
  local t=jsonDecode(data)
  if type(t)~="table" then return end
+ local vp=viewportSize()
  if type(t.winSize)=="table" and #t.winSize==2 then
-  local w=math.clamp(tonumber(t.winSize[1]) or 620,380,1000)
-  local h=math.clamp(tonumber(t.winSize[2]) or 460,280,800)
+  local w=math.clamp(tonumber(t.winSize[1]) or 620,380,math.min(1000,math.max(380,vp.X-20)))
+  local h=math.clamp(tonumber(t.winSize[2]) or 460,280,math.min(800,math.max(280,vp.Y-20)))
   win.Size=UDim2.fromOffset(w,h)
  end
  if type(t.winPos)=="table" and #t.winPos==2 then
-  win.Position=UDim2.fromOffset(tonumber(t.winPos[1]) or 0,tonumber(t.winPos[2]) or 0)
+  local x=tonumber(t.winPos[1]) or 40
+  local y=tonumber(t.winPos[2]) or 40
+  if x<=0 and y<=0 then x,y=40,40 end
+  local maxX=math.max(0,vp.X-math.min(win.Size.X.Offset,vp.X-80))
+  local maxY=math.max(0,vp.Y-100)
+  x=math.clamp(x,0,maxX)
+  y=math.clamp(y,0,maxY)
+  win.Position=UDim2.fromOffset(x,y)
  end
- if type(t.infoPos)=="table" and #t.infoPos==2 then
-  info.Position=UDim2.fromOffset(tonumber(t.infoPos[1]) or 16,tonumber(t.infoPos[2]) or 470)
+ if vp.X>=900 and type(t.infoPos)=="table" and #t.infoPos==2 then
+  local x=tonumber(t.infoPos[1]) or 16
+  local y=tonumber(t.infoPos[2]) or 470
+  if x>=0 and x<=vp.X-120 and y>=0 and y<=vp.Y-100 then
+   info.Position=UDim2.fromOffset(x,y)
+  end
  end
  if type(t.theme)=="string" and THEMES[t.theme] then
   CFG.Theme=t.theme COL=THEMES[t.theme]
@@ -379,9 +380,18 @@ local function discoverModules()
  return App and (Bot or Vortex) and Eng
 end
 if not discoverModules() then
- warn("MBOT CHESS v12.1: modul game tidak ditemukan.")
+ warn("MBOT CHESS v12.2: modul game tidak ditemukan.")
+ local pg0=pl:FindFirstChild("PlayerGui")
+ if pg0 then
+  local g=Instance.new("ScreenGui",pg0) g.Name="MBOT_ERR_V122"
+  local f=Instance.new("TextLabel",g)
+  f.Size=UDim2.new(0,320,0,100) f.Position=UDim2.new(0.5,-160,0.5,-50)
+  f.BackgroundColor3=Color3.fromRGB(180,30,30) f.TextColor3=Color3.new(1,1,1)
+  f.TextScaled=true f.Text="MBOT CHESS: module game tidak ditemukan"
+ end
  return
 end
+print("[MBOT] modules OK: App="..tostring(App~=nil).." Bot="..tostring(Bot~=nil).." Eng="..tostring(Eng~=nil))
 
 -- ============================================================
 -- INDEX / SIGN DETECTION
@@ -481,9 +491,8 @@ end
 hookSearch()
 
 -- ============================================================
--- FEN PARSER & HELPERS (table FEN)
+-- FEN & HELPERS
 -- ============================================================
-local FEN={}
 function FEN.parse(fen)
  if type(fen)~="string" then return nil end
  local placement,side,rights,ep,half,full=fen:match("^(%S+)%s+(%S+)%s+(%S+)%s+(%S+)%s+(%S+)%s+(%S+)")
@@ -540,12 +549,7 @@ local function countPieces(fen)
  for _ in pairs(pos.board) do n=n+1 end
  return n
 end
-local function toOurScore(raw,weWhite)
- if SCORE_WHITE_CENTRIC then return weWhite and raw or -raw end
- return raw
-end
 
-local PGN={}
 function PGN.exportSession(s)
  if not s then return nil,"no session" end
  local sans=s.sans or {}
@@ -572,7 +576,7 @@ function PGN.exportSession(s)
   else mt[#mt+1]=san end
  end
  return string.format(
-  '[Event "MBOT CHESS v12.1"]\n[Site "Roblox"]\n[Date "%s"]\n[Round "1"]\n[White "%s"]\n[Black "%s"]\n[Result "%s"]\n\n%s %s',
+  '[Event "MBOT CHESS v12.2"]\n[Site "Roblox"]\n[Date "%s"]\n[Round "1"]\n[White "%s"]\n[Black "%s"]\n[Result "%s"]\n\n%s %s',
   date,white,black,result,table.concat(mt," "),result),nil
 end
 function PGN.current() return PGN.exportSession(S.session) end
@@ -659,7 +663,7 @@ function FEN.afterUci(fen,uci)
 end
 
 -- ============================================================
--- STRATEGIC & GM 2.0
+-- GM 2.0
 -- ============================================================
 local GM_WEIGHTS={
  ["Universal GM"]={center=1.05,structure=1.00,activity=1.05,king=1.15,bishop=0.95,bias=0.28},
@@ -670,7 +674,6 @@ local GM_WEIGHTS={
  ["Endgame Virtuoso"]={center=0.90,structure=1.55,activity=1.05,king=1.00,bishop=1.10,bias=0.34},
  ["Creative Genius"]={center=1.20,structure=1.15,activity=1.40,king=0.95,bishop=0.90,bias=0.28},
 }
-local GM={}
 function GM.evalFen(fen)
  local pos=FEN.parse(fen)
  if not pos then return nil end
@@ -827,7 +830,7 @@ function GM.approach(risk,profile)
  return "Balanced",COL.text
 end
 function GM.interpret(fen)
- local s=S.session
+ local s=S and S.session
  if not s then
   S.gmPlans=nil S.gmRisk=nil S.gmApproach=nil S.gmApproachColor=nil
   return
@@ -860,7 +863,6 @@ end
 -- TABLEBASE
 -- ============================================================
 local httpRequest=request or http_request or (syn and syn.request)
-local TB={cache={},inflight={}}
 local function urlEncode(s)
  return (s:gsub("([^%w%-%._~])",function(c) return string.format("%%%02X",string.byte(c)) end))
 end
@@ -880,10 +882,9 @@ function TB.query(fen)
    local data=jsonDecode(resp.Body)
    if type(data)=="table" then
     TB.cache[fen]=data
-    if S.fen==fen then
+    if S and S.fen==fen then
      S.tablebase=data
-     Arrow.bump()
-     Arrow.request(false,0.05)
+     Arrow.bump() Arrow.request(false,0.05)
     end
    end
   end
@@ -908,7 +909,6 @@ end
 -- ============================================================
 local ARROW_STATE={pending=false,force=false,scheduleAt=0,lastVersion=-1,lastFen=nil,lastBoard=nil}
 local stateVersion=0
-local Arrow={}
 function Arrow.bump() stateVersion=stateVersion+1 end
 function Arrow.request(force,delay)
  local target=os.clock()+(delay or 0.10)
@@ -918,7 +918,6 @@ function Arrow.request(force,delay)
  ARROW_STATE.pending=true
  if force then ARROW_STATE.force=true end
 end
-
 local C_FROM=Color3.fromRGB(240,196,90)
 local C_TO=Color3.fromRGB(190,140,255)
 local C_ARR=Color3.fromRGB(190,140,255)
@@ -960,7 +959,6 @@ function Arrow.clear()
  S.hintHistory={} S.pvCandidates={} S.deferredRender=false
  Arrow.bump()
 end
-
 function Arrow.render(force)
  if not CFG.Hint or not S.isMyTurn or not S.fen then return false end
  local b=App and App.board
@@ -1034,7 +1032,6 @@ function Arrow.render(force)
  end
  return ok==true
 end
-
 function Arrow.applyHint(uci,force)
  if not CFG.Hint or not S.isMyTurn or type(uci)~="string" then return end
  if S.bestUci~=uci then S.bestUci=uci Arrow.bump() end
@@ -1074,7 +1071,6 @@ end
 -- ============================================================
 -- BOOK
 -- ============================================================
-local Book={}
 function Book.detect(ucis)
  local best,bestLen=nil,0
  for _,op in ipairs(OPENINGS) do
@@ -1124,11 +1120,6 @@ end
 -- ============================================================
 -- ENGINE CORE
 -- ============================================================
-local Engine={}
-local legalCache={s=nil,fen=nil,list=nil}
-local playing=false
-local searchGen,analyzing,analyzeFen=0,false,nil
-
 function Engine.remainMs(s)
  if s and s.clocks and type(s.clockFor)=="function" and s.myColor then
   local ok,ms=pcall(function() return s:clockFor(s.myColor,workspace:GetServerTimeNow()) end)
@@ -1165,7 +1156,8 @@ function Engine.getLegal(s,fen)
  if not s or not s.engine or type(s.engine.legalMoves)~="function"
     or type(s.engine.moveToUci)~="function" then return {} end
  local keyFen=fen or S.fen
- if legalCache.s==s and legalCache.fen==keyFen and legalCache.list then return legalCache.list end
+ local lc=Engine.legalCache
+ if lc.s==s and lc.fen==keyFen and lc.list then return lc.list end
  local list={}
  local ok=pcall(function()
   for _,m in ipairs(s.engine:legalMoves()) do
@@ -1174,7 +1166,7 @@ function Engine.getLegal(s,fen)
   end
  end)
  if not ok then return {} end
- legalCache.s,legalCache.fen,legalCache.list=s,keyFen,list
+ lc.s,lc.fen,lc.list=s,keyFen,list
  return list
 end
 local function classifyAndRecord(uci,san,moverIsUs,oldFen,newFen,cpBefore,cpAfter,extra)
@@ -1200,13 +1192,13 @@ local function classifyAndRecord(uci,san,moverIsUs,oldFen,newFen,cpBefore,cpAfte
   moverIsUs and "OUR" or "OPP",san or uci,class,math.floor(loss)))
 end
 function Engine.commit(s,uci)
- if playing or not s or s.over or type(uci)~="string" then return false end
+ if Engine.playing or not s or s.over or type(uci)~="string" then return false end
  if not Engine.isMyTurn(s) then return false end
  local f,t=algToIdx(uci:sub(1,2)),algToIdx(uci:sub(3,4))
  if not (f and t) then return false end
  local promo=PROMO[uci:sub(5,5)] or 0
  if not Engine.isLegal(s,uci) then return false end
- playing=true
+ Engine.playing=true
  local ok=false
  local runOk=pcall(function()
   local a=App
@@ -1220,7 +1212,7 @@ function Engine.commit(s,uci)
    if cOk and res~=false then ok=true end
   end
  end)
- playing=false
+ Engine.playing=false
  return runOk and ok
 end
 local function normRes(uci,info_,fbDepth)
@@ -1248,7 +1240,6 @@ function Engine.analyseOnce(fen,moves,budget,depth)
  if ok and type(r)=="table" and type(r.best)=="string" then return normRes(r.best,r,depth) end
  return nil
 end
-
 function Engine.updateBest(fen,r,forceVisual)
  if not r or type(r.best)~="string" or S.fen~=fen then return end
  local rDepth=tonumber(r.depth) or 0
@@ -1291,7 +1282,6 @@ function Engine.updateBest(fen,r,forceVisual)
   else S.deferredRender=true end
  end
 end
-
 function Engine.buildPV(fen,moves,best,myGen)
  S.pvCandidates={}
  if not CFG.MultiPV or not best or not S.session then return end
@@ -1309,7 +1299,7 @@ function Engine.buildPV(fen,moves,best,myGen)
  local results={}
  local checked=0
  for _,u in ipairs(cands) do
-  if myGen~=searchGen or S.fen~=fen then return end
+  if myGen~=Engine.searchGen or S.fen~=fen then return end
   if checked>=cap then break end
   checked=checked+1
   local nm=table.clone(moves or {}) table.insert(nm,u)
@@ -1326,7 +1316,6 @@ function Engine.buildPV(fen,moves,best,myGen)
  if S.deepReady then Arrow.bump() Arrow.request(false,0.05)
  else S.deferredRender=true end
 end
-
 GM.updateChoice=function(fen)
  local oldGm=S.gmUci
  local cands=S.pvCandidates or {}
@@ -1358,19 +1347,18 @@ GM.updateChoice=function(fen)
   else S.deferredRender=true end
  end
 end
-
 function Engine.startAnalysis(fen,moves,force)
  if not fen then return end
- if not force and analyzing and analyzeFen==fen then return end
- if not force and analyzeFen==fen and S.deepReady then return end
- searchGen=searchGen+1
- local myGen=searchGen
- analyzing=true analyzeFen=fen S.deepReady=false S.thinking=true
+ if not force and Engine.analyzing and Engine.analyzeFen==fen then return end
+ if not force and Engine.analyzeFen==fen and S.deepReady then return end
+ Engine.searchGen=Engine.searchGen+1
+ local myGen=Engine.searchGen
+ Engine.analyzing=true Engine.analyzeFen=fen S.deepReady=false S.thinking=true
  if force then S.bestDepth=-1 S.pvCandidates={} Arrow.bump() end
  task.spawn(function()
   local startedAt=os.clock()
   local okAll,err=pcall(function()
-   local function cancelled() return myGen~=searchGen or S.fen~=fen end
+   local function cancelled() return myGen~=Engine.searchGen or S.fen~=fen end
    local prof=getProfile(CFG.EnemyRating)
    local budget=prof.think
    if U.TouchEnabled and not U.KeyboardEnabled then budget=budget*0.72 end
@@ -1425,10 +1413,9 @@ function Engine.startAnalysis(fen,moves,force)
    end
   end)
   if not okAll then log("ERROR","SEARCH",tostring(err)) end
-  if myGen==searchGen then S.thinking=false analyzing=false end
+  if myGen==Engine.searchGen then S.thinking=false Engine.analyzing=false end
  end)
 end
-
 function Engine.chooseMove(s,res,fen,moves)
  if not res or not res.best then return nil end
  if CFG.Mode=="Grandmaster" then
@@ -1479,7 +1466,6 @@ function Engine.computeDelay(res,isBook,remain,fen)
  if res and math.abs(cpOf(res))>=300 then return 0 end
  return prof.minD+math.random()*math.max(0,prof.maxD-prof.minD)
 end
-
 function Engine.updateLast(s)
  local ucis=s and s.ucis or {}
  if #ucis>0 then
@@ -1495,6 +1481,29 @@ function Engine.updateLast(s)
  Arrow.clearLast()
 end
 
+S={
+ fen=nil,bestUci=nil,bestSan=nil,bestResult=nil,bestDepth=-1,
+ session=nil,pendingMove=nil,pendingSan=nil,pendingFen=nil,pendingAt=0,
+ lastCommittedFen=nil,thinking=false,deepReady=false,
+ openingName="menunggu",openingChosen=nil,openingDeviation=false,openingEco=nil,openingDeviationAt=0,
+ trackedSession=nil,isMyTurn=false,
+ appliedFen=nil,appliedUci=nil,appliedGmUci=nil,appliedBoard=nil,
+ lastPlayedSan="-",hintHistory={},pvCandidates={},legalMoveCount=0,
+ analysisRuns=0,lastAnalysisSeconds=0,evalHistory={},
+ gmUci=nil,gmExplanation="Menunggu analisis posisi.",gmScore=nil,gmGap=nil,gmBreakdown=nil,
+ gmPlans=nil,gmRisk=nil,gmApproach=nil,gmApproachColor=nil,
+ pendingSession=nil,pendingAuto=false,autoCommitFailures=0,
+ commitAwaitFen=nil,commitAwaitAt=0,commitAwaitRetries=0,
+ commitBlockedFen=nil,commitStallNotified=false,
+ previousPositionEval=nil,lastEvalCp=0,lastEvalWinPct=50,evalGraphData={},
+ autoResignFired=false,autoDrawFired=false,lastOpponentMoveSan=nil,lastOpponentMoveAt=0,
+ gameStartedAt=os.clock(),movesPlayed=0,materialWhite=0,materialBlack=0,materialDiff=0,
+ lastOppMoveQuality=nil,lastOppMoveQualityColor=nil,lastOppMoveDelta=0,
+ lastOppMoveQualitySan=nil,lastOppMoveQualityAt=0,pgnArchive={},moveHistory={},
+ lastMicroAnalysis=nil,lastMicroFen=nil,pendingOppClassify=nil,
+ deferredRender=false,confidenceHistory={},confidence=0,tablebase=nil,
+}
+
 function Engine.readState()
  local s=App and App.session
  if not s then
@@ -1506,8 +1515,8 @@ function Engine.readState()
   S.bestUci=nil S.bestSan=nil S.bestResult=nil S.bestDepth=-1
   S.hintHistory={} S.pvCandidates={} S.evalHistory={} S.evalGraphData={}
   S.confidenceHistory={} S.confidence=0 S.tablebase=nil
-  legalCache.s,legalCache.fen,legalCache.list=nil,nil,nil
-  analyzeFen=nil Arrow.clear() Arrow.clearLast()
+  Engine.legalCache.s,Engine.legalCache.fen,Engine.legalCache.list=nil,nil,nil
+  Engine.analyzeFen=nil Arrow.clear() Arrow.clearLast()
   return
  end
  S.session=s
@@ -1527,8 +1536,8 @@ function Engine.readState()
   S.pvCandidates={} S.hintHistory={} S.evalHistory={} S.evalGraphData={}
   S.moveHistory={} S.lastMicroAnalysis=nil S.lastMicroFen=nil S.pendingOppClassify=nil
   S.confidenceHistory={} S.confidence=0 S.tablebase=nil
-  legalCache.s,legalCache.fen,legalCache.list=nil,nil,nil
-  analyzeFen=nil S.deepReady=false
+  Engine.legalCache.s,Engine.legalCache.fen,Engine.legalCache.list=nil,nil,nil
+  Engine.analyzeFen=nil S.deepReady=false
   Arrow.clear() Arrow.clearLast()
  end
  local ok,fen=pcall(function() return s.engine:getFen() end)
@@ -1551,11 +1560,11 @@ function Engine.readState()
   S.fen=fen
   S.pendingMove=nil S.pendingSession=nil S.pendingAuto=false
   S.commitAwaitFen=nil S.commitBlockedFen=nil S.lastCommittedFen=nil S.pendingFen=nil
-  analyzeFen=nil S.deepReady=false S.isMyTurn=isMine
+  Engine.analyzeFen=nil S.deepReady=false S.isMyTurn=isMine
   S.bestUci=nil S.bestSan=nil S.bestResult=nil S.bestDepth=-1
   S.pvCandidates={} S.confidenceHistory={} S.confidence=0 S.tablebase=nil
   S.gmUci=nil S.gmPlans=nil S.gmRisk=nil S.gmApproach=nil S.gmApproachColor=nil
-  legalCache.s,legalCache.fen,legalCache.list=nil,nil,nil
+  Engine.legalCache.s,Engine.legalCache.fen,Engine.legalCache.list=nil,nil,nil
   S.legalMoveCount=#Engine.getLegal(s,fen)
   Arrow.clear()
   Book.update(s)
@@ -1574,7 +1583,7 @@ function Engine.readState()
    end
   end
   if isMine and not s.over and (CFG.Hint or CFG.AutoPlay)
-     and (not analyzing or analyzeFen~=fen) and not S.deepReady then
+     and (not Engine.analyzing or Engine.analyzeFen~=fen) and not S.deepReady then
    Engine.startAnalysis(fen,s.ucis or {})
   end
  end
@@ -1583,7 +1592,6 @@ end
 -- ============================================================
 -- AUTOPLAY
 -- ============================================================
-local Auto={}
 function Auto.tick()
  if not CFG.AutoPlay then return end
  local s=S.session
@@ -1611,11 +1619,11 @@ function Auto.tick()
  end
  local remain=Engine.remainMs(s)
  if not S.deepReady and remain>2000 then
-  if not analyzing or analyzeFen~=fen then Engine.startAnalysis(fen,s.ucis or {}) end
+  if not Engine.analyzing or Engine.analyzeFen~=fen then Engine.startAnalysis(fen,s.ucis or {}) end
   return
  end
  if not S.bestUci or not S.bestResult then
-  if not analyzing or analyzeFen~=fen then Engine.startAnalysis(fen,s.ucis or {}) end
+  if not Engine.analyzing or Engine.analyzeFen~=fen then Engine.startAnalysis(fen,s.ucis or {}) end
   return
  end
  local uci=Engine.chooseMove(s,S.bestResult,fen,s.ucis or {})
@@ -1634,7 +1642,7 @@ function Auto.process()
  end
  if not Engine.isLegal(s,uci) then
   S.pendingMove=nil S.pendingSession=nil S.pendingAuto=false
-  S.deepReady=false analyzeFen=nil return
+  S.deepReady=false Engine.analyzeFen=nil return
  end
  local san=S.pendingSan or toSan(fen,uci)
  local oldResult=S.bestResult local oldFen=fen local oldLC=S.legalMoveCount or 99
@@ -1649,7 +1657,7 @@ function Auto.process()
     else S.commitBlockedFen=fen end
    end
   end
-  analyzeFen=nil S.bestDepth=-1 return
+  Engine.analyzeFen=nil S.bestDepth=-1 return
  end
  S.autoCommitFailures=0 S.lastCommittedFen=fen
  S.commitAwaitFen=fen S.commitAwaitAt=os.clock() S.commitStallNotified=false
@@ -1659,7 +1667,7 @@ function Auto.process()
  S.pvCandidates={} S.gmUci=nil S.hintHistory={} S.deepReady=false
  Arrow.clear()
  if CFG.Classification and CFG.MicroAnalysis and oldResult then
-  searchGen=searchGen+1
+  Engine.searchGen=Engine.searchGen+1
   task.spawn(function()
    task.wait(0.12)
    if S.fen~=oldFen then return end
@@ -1711,7 +1719,6 @@ local UI_SOUND_IDS={
  Confirm="rbxassetid://9080070218",Control="rbxassetid://6214955871",
  Navigation="rbxassetid://4499400560",Toggle="rbxassetid://9119717523",
 }
-local UI={activeScale=1,blur=nil,blurUsers=0}
 local function Tween(inst,props,info_)
  local t=T:Create(inst,info_ or TI.Normal,props) t:Play() return t
 end
@@ -1814,7 +1821,7 @@ function UI.drag(topbar,obj,canDrag)
 end
 
 local pg=pl:WaitForChild("PlayerGui")
-Ref.gui=mk("ScreenGui",{Name="MBOT_CHESS_V121",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=100},pg)
+Ref.gui=mk("ScreenGui",{Name="MBOT_CHESS_V122",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=100},pg)
 Ref.ddGui=mk("ScreenGui",{Name="MBOT_DROPDOWN",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=200},pg)
 Ref.toastGui=mk("ScreenGui",{Name="MBOT_TOAST",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=250},pg)
 
@@ -1849,12 +1856,6 @@ function UI.toast(text,kind,duration)
  end)
 end
 
-local activeDropdownFrame,activeDropdownOverlay=nil,nil
-function Ref.closeDropdown()
- if activeDropdownOverlay then pcall(function() activeDropdownOverlay:Destroy() end) activeDropdownOverlay=nil end
- if activeDropdownFrame then pcall(function() activeDropdownFrame:Destroy() end) activeDropdownFrame=nil end
-end
-
 -- ============================================================
 -- UI INIT: WINDOW
 -- ============================================================
@@ -1862,9 +1863,14 @@ local WIN_W,WIN_H=620,460
 local resizeCleanup=nil
 
 local function init_window()
+ local vp=viewportSize()
+ local initX=math.max(24,math.floor(vp.X/2-WIN_W/2))
+ local initY=math.max(24,math.floor(vp.Y/2-WIN_H/2))
+ local w,h=math.min(WIN_W,math.max(380,vp.X-20)),math.min(WIN_H,math.max(280,vp.Y-20))
+ if vp.X<640 then initX=math.max(8,math.floor((vp.X-w)/2)) initY=math.max(8,math.floor((vp.Y-h)/2)) end
  local win=mk("Frame",{
-  Size=UDim2.fromOffset(WIN_W,WIN_H),Position=UDim2.new(0.5,0,0.5,0),
-  AnchorPoint=Vector2.new(0.5,0.5),BackgroundColor3=COL.bg,
+  Size=UDim2.fromOffset(w,h),Position=UDim2.fromOffset(initX,initY),
+  AnchorPoint=Vector2.new(0,0),BackgroundColor3=COL.bg,
   BorderSizePixel=0,Active=true,Visible=false
  },Ref.gui)
  Ref.win=win
@@ -1880,7 +1886,7 @@ local function init_window()
   BackgroundTransparency=1,Text="MBOT CHESS",TextColor3=COL.text,TextSize=15,
   Font=Enum.Font.GothamBold,TextXAlignment=Enum.TextXAlignment.Left},header)
  mk("TextLabel",{Size=UDim2.fromOffset(180,14),Position=UDim2.fromOffset(44,26),
-  BackgroundTransparency=1,Text="v12.1 · Modular",
+  BackgroundTransparency=1,Text="v12.2 · Modular",
   TextColor3=COL.sub,TextSize=9,Font=Enum.Font.GothamMedium,
   TextXAlignment=Enum.TextXAlignment.Left},header)
  local statusDot=mk("Frame",{Size=UDim2.fromOffset(8,8),Position=UDim2.new(1,-108,0.5,-4),
@@ -1931,14 +1937,14 @@ local function init_window()
  Ref.searchBox=searchBox
 
  local sidebar=mk("ScrollingFrame",{
-  Size=UDim2.fromOffset(150,WIN_H-104),Position=UDim2.fromOffset(16,96),
+  Size=UDim2.fromOffset(150,math.max(60,h-104)),Position=UDim2.fromOffset(16,96),
   BackgroundTransparency=1,BorderSizePixel=0,ScrollBarThickness=2,
   ScrollBarImageColor3=COL.accent,CanvasSize=UDim2.new(0,0,0,0),
   AutomaticCanvasSize=Enum.AutomaticSize.Y
  },win)
  mk("UIListLayout",{Padding=UDim.new(0,4),SortOrder=Enum.SortOrder.LayoutOrder},sidebar)
  local content=mk("Frame",{
-  Size=UDim2.fromOffset(WIN_W-150-48,WIN_H-104),Position=UDim2.fromOffset(150+32,96),
+  Size=UDim2.fromOffset(math.max(80,w-150-48),math.max(60,h-104)),Position=UDim2.fromOffset(150+32,96),
   BackgroundTransparency=1,BorderSizePixel=0
  },win)
  Ref.sidebar=sidebar Ref.content=content
@@ -1965,22 +1971,22 @@ local function init_window()
    rc1=U.TouchMoved:Connect(function(t)
     if not resizing then return end
     local d=(t.Position-resizeStart)/math.max(UI.activeScale,0.05)
-    local w=math.clamp(startSize.X.Offset+d.X,minW,maxW)
-    local h=math.clamp(startSize.Y.Offset+d.Y,minH,maxH)
-    win.Size=UDim2.fromOffset(w,h)
-    sidebar.Size=UDim2.fromOffset(150,math.max(60,h-104))
-    content.Size=UDim2.fromOffset(math.max(80,w-150-48),math.max(60,h-104))
+    local w2=math.clamp(startSize.X.Offset+d.X,minW,maxW)
+    local h2=math.clamp(startSize.Y.Offset+d.Y,minH,maxH)
+    win.Size=UDim2.fromOffset(w2,h2)
+    sidebar.Size=UDim2.fromOffset(150,math.max(60,h2-104))
+    content.Size=UDim2.fromOffset(math.max(80,w2-150-48),math.max(60,h2-104))
    end)
    rc2=U.TouchEnded:Connect(function() resizing=false end)
   else
    rc1=U.InputChanged:Connect(function(inp2)
     if not resizing or inp2.UserInputType~=Enum.UserInputType.MouseMovement then return end
     local d=(inp2.Position-resizeStart)/math.max(UI.activeScale,0.05)
-    local w=math.clamp(startSize.X.Offset+d.X,minW,maxW)
-    local h=math.clamp(startSize.Y.Offset+d.Y,minH,maxH)
-    win.Size=UDim2.fromOffset(w,h)
-    sidebar.Size=UDim2.fromOffset(150,math.max(60,h-104))
-    content.Size=UDim2.fromOffset(math.max(80,w-150-48),math.max(60,h-104))
+    local w2=math.clamp(startSize.X.Offset+d.X,minW,maxW)
+    local h2=math.clamp(startSize.Y.Offset+d.Y,minH,maxH)
+    win.Size=UDim2.fromOffset(w2,h2)
+    sidebar.Size=UDim2.fromOffset(150,math.max(60,h2-104))
+    content.Size=UDim2.fromOffset(math.max(80,w2-150-48),math.max(60,h2-104))
    end)
    rc2=U.InputEnded:Connect(function(inp2)
     if inp.UserInputType==Enum.UserInputType.MouseButton1 then resizing=false end
@@ -1992,7 +1998,6 @@ local function init_window()
   if rc2 then pcall(function() rc2:Disconnect() end) rc2=nil end
  end
 
- -- nav
  local NAV={
   {id="engine",label="Engine",icon="⚙"},{id="visual",label="Visual",icon="◆"},
   {id="opening",label="Opening",icon="♟"},{id="auto",label="Auto Actions",icon="⚡"},
@@ -2041,9 +2046,8 @@ local function init_window()
 end
 
 -- ============================================================
--- UI COMPONENTS & PAGES
+-- COMPONENTS & PAGES
 -- ============================================================
-local Comp={}
 function Comp.section(pc,text,order)
  local row=mk("Frame",{Size=UDim2.new(1,-4,0,22),LayoutOrder=order,BackgroundTransparency=1},pc)
  mk("TextLabel",{Size=UDim2.new(1,0,1,0),BackgroundTransparency=1,Text=text,
@@ -2086,7 +2090,7 @@ function Comp.toggle(pc,key,text,order,get,set,cb)
 end
 function Comp.openDropdown(anchor,options,current,fmt,onSelect)
  Ref.closeDropdown()
- local vp=workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1280,720)
+ local vp=viewportSize()
  local ax,ay=anchor.AbsolutePosition.X,anchor.AbsolutePosition.Y
  local aw,ah=anchor.AbsoluteSize.X,anchor.AbsoluteSize.Y
  local itemH,pad=28,6
@@ -2200,7 +2204,7 @@ local function init_pages()
     S.commitStallNotified=false S.autoCommitFailures=0
     UI.toast("Auto Play aktif","success",1.5)
    end
-   if v and S.isMyTurn and S.fen and S.session and (not analyzing or analyzeFen~=S.fen) then
+   if v and S.isMyTurn and S.fen and S.session and (not Engine.analyzing or Engine.analyzeFen~=S.fen) then
     Engine.startAnalysis(S.fen,S.session.ucis or {})
    end
   end)
@@ -2365,15 +2369,37 @@ local function init_pages()
   function() return CFG.CompactMode end,
   function(v)
    CFG.CompactMode=v
-   local w,h=CFG.CompactMode and 520 or WIN_W,CFG.CompactMode and 400 or WIN_H
-   if Ref.win then Ref.win.Size=UDim2.fromOffset(w,h) end
-   if Ref.sidebar then Ref.sidebar.Size=UDim2.fromOffset(150,math.max(60,h-104)) end
-   if Ref.content then Ref.content.Size=UDim2.fromOffset(math.max(80,w-150-48),math.max(60,h-104)) end
+   local w2,h2=CFG.CompactMode and 520 or WIN_W,CFG.CompactMode and 400 or WIN_H
+   if Ref.win then Ref.win.Size=UDim2.fromOffset(w2,h2) end
+   if Ref.sidebar then Ref.sidebar.Size=UDim2.fromOffset(150,math.max(60,h2-104)) end
+   if Ref.content then Ref.content.Size=UDim2.fromOffset(math.max(80,w2-150-48),math.max(60,h2-104)) end
   end)
  Comp.button(pcInterface,"Refresh Arrow Layers",11,COL.togOff,function()
   Arrow.request(true,0.05) UI.toast("Arrows refreshed","info",1)
  end)
- Comp.button(pcInterface,"Reset Current Analysis",12,Color3.fromRGB(55,31,43),function()
+ Comp.button(pcInterface,"Reset UI Layout",12,Color3.fromRGB(31,44,55),function()
+  local vp=viewportSize()
+  if Ref.win then
+   local w2,h2=math.min(WIN_W,math.max(380,vp.X-20)),math.min(WIN_H,math.max(280,vp.Y-20))
+   Ref.win.Size=UDim2.fromOffset(w2,h2)
+   Ref.win.Position=UDim2.fromOffset(math.max(8,math.floor(vp.X/2-w2/2)),math.max(8,math.floor(vp.Y/2-h2/2)))
+   Ref.win.Visible=true
+  end
+  if Ref.sidebar and Ref.win then Ref.sidebar.Size=UDim2.fromOffset(150,math.max(60,Ref.win.Size.Y.Offset-104)) end
+  if Ref.content and Ref.win then Ref.content.Size=UDim2.fromOffset(math.max(80,Ref.win.Size.X.Offset-198),math.max(60,Ref.win.Size.Y.Offset-104)) end
+  if Ref.info then
+   if vp.X>=900 and Ref.win then
+    local wr=Ref.win.Position.X.Offset+Ref.win.Size.X.Offset+12
+    Ref.info.Position=UDim2.fromOffset(math.clamp(wr,8,vp.X-440),16)
+   else
+    Ref.info.Position=UDim2.new(0,8,1,-568)
+   end
+   Ref.info.Visible=CFG.ShowInfo
+  end
+  pcall(Persist.save)
+  UI.toast("UI layout reset","success",1.5)
+ end)
+ Comp.button(pcInterface,"Reset Current Analysis",13,Color3.fromRGB(55,31,43),function()
   Ref.closeDropdown()
   S.openingChosen=nil S.openingDeviation=false S.openingName="menunggu" S.openingEco=nil
   S.bestUci=nil S.bestSan=nil S.bestResult=nil S.bestDepth=-1
@@ -2381,7 +2407,7 @@ local function init_pages()
   S.deepReady=false S.pvCandidates={} S.hintHistory={} S.evalGraphData={}
   S.moveHistory={} S.confidenceHistory={} S.confidence=0 S.tablebase=nil
   S.gmPlans=nil S.gmRisk=nil S.gmApproach=nil S.gmApproachColor=nil
-  analyzeFen=nil Arrow.clear() Arrow.clearLast()
+  Engine.analyzeFen=nil Arrow.clear() Arrow.clearLast()
   if S.session then Book.update(S.session) end
   if S.fen and S.isMyTurn and S.session then Engine.startAnalysis(S.fen,S.session.ucis or {},true) end
   UI.toast("Analysis reset","warn",1.5)
@@ -2414,7 +2440,6 @@ local function init_pages()
   pcall(Persist.load) UI.toast("Panel state loaded","success",1.5)
  end)
 
- -- search filter
  local allRows={}
  for _,pc in pairs(Ref.pages) do
   for _,ch in ipairs(pc:GetChildren()) do
@@ -2518,12 +2543,13 @@ end
 -- UI INIT: CARDS
 -- ============================================================
 local function init_cards()
- local infoGui=mk("ScreenGui",{Name="MBOT_INFO_V121",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=99},pg)
+ local infoGui=mk("ScreenGui",{Name="MBOT_INFO_V122",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=99},pg)
+ Ref.infoGui=infoGui
  local info=mk("Frame",{
   Size=UDim2.fromOffset(420,560),Position=UDim2.fromOffset(16,470),
   BackgroundColor3=COL.bg,BorderSizePixel=0,Active=true
  },infoGui)
- Ref.infoGui=infoGui Ref.info=info
+ Ref.info=info
  corner(info,12) stroke(info,COL.stroke,1,0.3)
  mk("UIGradient",{Rotation=90,Color=ColorSequence.new(COL.gradTop,COL.gradBot)},info)
 
@@ -2556,7 +2582,6 @@ local function init_cards()
   return c
  end
 
- -- 1 best move
  local bestCard=mkCard(1,108)
  mk("TextLabel",{Size=UDim2.new(0.5,-12,0,14),Position=UDim2.fromOffset(10,6),
   BackgroundTransparency=1,Text="BEST MOVE",TextColor3=COL.sub,TextSize=9,
@@ -2592,7 +2617,6 @@ local function init_cards()
   UI.toast("Move: "..(S.pendingSan or u),"success",1.2)
  end)
 
- -- 2 eval
  local evalCard=mkCard(2,86)
  mk("TextLabel",{Size=UDim2.new(1,-20,0,14),Position=UDim2.fromOffset(10,6),
   BackgroundTransparency=1,Text="EVALUATION",TextColor3=COL.sub,TextSize=9,
@@ -2623,7 +2647,6 @@ local function init_cards()
    BackgroundColor3=COL.good,BorderSizePixel=0,AnchorPoint=Vector2.new(0,0.5),Visible=false},graphH)
  end
 
- -- 3 strategic
  local stratCard=mkCard(3,128)
  mk("TextLabel",{Size=UDim2.new(1,-20,0,14),Position=UDim2.fromOffset(10,6),
   BackgroundTransparency=1,Text="GRANDMASTER PLAN",TextColor3=COL.sub,TextSize=9,
@@ -2647,7 +2670,6 @@ local function init_cards()
   BackgroundTransparency=1,Text="",TextColor3=COL.sub,TextSize=10,
   Font=Enum.Font.GothamBold,TextXAlignment=Enum.TextXAlignment.Left},stratCard)
 
- -- 4 material
  local matCard=mkCard(4,68)
  mk("TextLabel",{Size=UDim2.new(1,-20,0,14),Position=UDim2.fromOffset(10,6),
   BackgroundTransparency=1,Text="MATERIAL",TextColor3=COL.sub,TextSize=9,
@@ -2662,7 +2684,6 @@ local function init_cards()
   BackgroundTransparency=1,Text="",TextColor3=COL.text,TextSize=14,
   Font=Enum.Font.GothamBold,TextXAlignment=Enum.TextXAlignment.Left},matCard)
 
- -- 5 stats
  local statsCard=mkCard(5,68)
  mk("TextLabel",{Size=UDim2.new(1,-20,0,14),Position=UDim2.fromOffset(10,6),
   BackgroundTransparency=1,Text="ENGINE STATS",TextColor3=COL.sub,TextSize=9,
@@ -2679,7 +2700,6 @@ local function init_cards()
   Font=Enum.Font.Gotham,TextXAlignment=Enum.TextXAlignment.Left,
   TextTruncate=Enum.TextTruncate.AtEnd},statsCard)
 
- -- 6 tablebase
  local tbCard=mkCard(6,48)
  mk("TextLabel",{Size=UDim2.new(1,-20,0,14),Position=UDim2.fromOffset(10,6),
   BackgroundTransparency=1,Text="TABLEBASE (7-MAN)",TextColor3=COL.sub,TextSize=9,
@@ -2688,7 +2708,6 @@ local function init_cards()
   BackgroundTransparency=1,Text="—",TextColor3=COL.text,TextSize=11,
   Font=Enum.Font.GothamBold,TextXAlignment=Enum.TextXAlignment.Left},tbCard)
 
- -- 7 history
  local histCard=mkCard(7,120)
  mk("TextLabel",{Size=UDim2.new(1,-20,0,14),Position=UDim2.fromOffset(10,6),
   BackgroundTransparency=1,Text="MOVE HISTORY",TextColor3=COL.sub,TextSize=9,
@@ -2716,16 +2735,16 @@ end
 local function init_viewport()
  local vc,cc
  local function refreshScale()
-  local cam=workspace.CurrentCamera
-  local vp=cam and cam.ViewportSize or Vector2.new(1280,720)
+  local vp=viewportSize()
   if not Ref.info then return end
   if vp.X>=900 and Ref.win then
-   local winRight=Ref.win.AbsolutePosition.X+Ref.win.AbsoluteSize.X+12
-   Ref.info.Position=UDim2.fromOffset(math.clamp(winRight,8,vp.X-440),16)
+   local wr=Ref.win.AbsolutePosition.X+Ref.win.AbsoluteSize.X+12
+   Ref.info.Position=UDim2.fromOffset(math.clamp(wr,8,vp.X-440),16)
   else
    Ref.info.Position=UDim2.new(0,8,1,-568)
   end
  end
+ Ref.refreshViewport=refreshScale
  local function bindCam()
   if vc then pcall(function() vc:Disconnect() end) vc=nil end
   local cam=workspace.CurrentCamera
@@ -2984,15 +3003,29 @@ local function updateInfo()
 end
 
 -- ============================================================
--- INIT & CLEANUP
+-- INIT WITH DIAGNOSTICS
 -- ============================================================
-init_window()
-init_pages()
-init_floating()
-init_cards()
-local viewportCleanup=init_viewport()
-init_hotkeys()
+local ok1,e1=pcall(init_window); print("[MBOT] init_window:",ok1,tostring(e1))
+local ok2,e2=pcall(init_pages); print("[MBOT] init_pages:",ok2,tostring(e2))
+local ok3,e3=pcall(init_floating); print("[MBOT] init_floating:",ok3,tostring(e3))
+local ok4,e4=pcall(init_cards); print("[MBOT] init_cards:",ok4,tostring(e4))
+local viewportCleanup
+local ok5,e5=pcall(function() viewportCleanup=init_viewport() end); print("[MBOT] init_viewport:",ok5,tostring(e5))
+local ok6,e6=pcall(init_hotkeys); print("[MBOT] init_hotkeys:",ok6,tostring(e6))
 
+if Ref.selectPage then pcall(Ref.selectPage,"engine") end
+local okP,eP=pcall(Persist.load); print("[MBOT] persist.load:",okP,tostring(eP))
+if Ref.refreshViewport then pcall(Ref.refreshViewport) end
+
+if Ref.win then Ref.win.Visible=true end
+if Ref.floatBtn then Ref.floatBtn.Visible=false end
+if Ref.info then Ref.info.Visible=CFG.ShowInfo end
+if Ref.playBtn then Ref.playBtn.Visible=CFG.ShowPlayBtn end
+pcall(UI.acquireBlur)
+
+-- ============================================================
+-- CLEANUP
+-- ============================================================
 local cleaned=false
 local function cleanup()
  if cleaned then return end
@@ -3037,10 +3070,5 @@ task.spawn(function()
  end
 end)
 
-if Ref.selectPage then Ref.selectPage("engine") end
-pcall(Persist.load)
-if Ref.win then Ref.win.Visible=true end
-if Ref.floatBtn then Ref.floatBtn.Visible=false end
-UI.acquireBlur()
-log("INFO","INIT","MBOT CHESS v12.1 loaded")
-print("MBOT CHESS v12.1 aktif — modular, <200 locals/func")
+log("INFO","INIT","MBOT CHESS v12.2 loaded")
+print("MBOT CHESS v12.2 aktif — UI visible, persist safe, diagnostics ready")
