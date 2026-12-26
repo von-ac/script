@@ -1,0 +1,1232 @@
+-- hellmet_ui_final.lua
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local Lighting = game:GetService("Lighting")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+
+local LocalPlayer = Players.LocalPlayer
+
+local CONFIG = {
+    esp_enabled = true,
+    chams_enabled = true,
+    fullbright_enabled = true,
+    no_fog_enabled = true,
+    silent_aim_enabled = true,
+    fov_circle_enabled = true,
+
+    esp_transparency = 0.15,      -- 0.05 (solid) .. 0.95 (tipis)
+    chams_fill_transparency = 0.55,
+    fullbright_brightness = 2.0,  -- 0.5 .. 5.0
+    silent_aim_fov = 35,          -- 10 .. 180 derajat
+    silent_aim_target = "Head",
+    teammate_check = true,
+    debug = false,
+
+    esp_color = Color3.fromRGB(255, 60, 60),
+    chams_color = Color3.fromRGB(255, 40, 40),
+    chams_outline_color = Color3.fromRGB(255, 255, 255),
+    fov_circle_color = Color3.fromRGB(255, 255, 255),
+}
+
+-- State runtime
+local esp_store = {}          -- [model] = { billboard, label }
+local chams_store = {}        -- [model] = Highlight
+local model_cache = {}        -- [model] = { head, owner, is_team, is_local, last_scan, last_head_pos }
+local nameplate_cache = {}    -- [TextLabel] = { label, gui, text, adornee }
+local orig_lighting = {}
+local fov_circle = nil
+local ui_gui = nil
+local ui_panel = nil
+local ui_toggle_btn = nil
+local ui_built = false
+local last_visual_update = 0
+local local_model_ref = nil
+
+local cached_enemy_heads = {}
+local cached_look_vector = Vector3.new(0, 0, -1)
+
+local function log(...)
+    if CONFIG.debug then
+        print("[HELLMET]", ...)
+    end
+end
+
+local function safe_call(fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok then
+        log("err:", err)
+    end
+    return ok, err
+end
+
+-- =========================================================
+-- TEAM & OWNER NORMALIZATION
+-- =========================================================
+local function get_team_name(t)
+    if t == nil then return nil end
+    local tp = typeof(t)
+    if tp == "string" then return t end
+    if tp == "Instance" and t:IsA("Team") then return t.Name end
+    return tostring(t)
+end
+
+local function same_team_player(p1, p2)
+    if not p1 or not p2 then return false end
+    local t1 = get_team_name(p1.Team)
+    local t2 = get_team_name(p2.Team)
+    if t1 and t2 and t1 == t2 then
+        return true
+    end
+    if p1.TeamColor and p2.TeamColor and p1.TeamColor.Name == p2.TeamColor.Name then
+        return true
+    end
+    return false
+end
+
+local function clean_name_text(txt)
+    if type(txt) ~= "string" then return "" end
+    local s = string.gsub(txt, "^%s+", "")
+    s = string.gsub(s, "%s+$", "")
+    s = string.gsub(s, "@", "")
+    s = string.gsub(s, "%[.-%]", "")
+    return s
+end
+
+-- =========================================================
+-- NAMEPLATE CACHE (untuk deteksi owner/team tanpa GetNetworkOwner)
+-- =========================================================
+local function register_nameplate(label)
+    if not label or not label:IsA("TextLabel") then return end
+    local gui = label:FindFirstAncestorOfClass("BillboardGui") or label:FindFirstAncestorOfClass("SurfaceGui")
+    if not gui then return end
+    nameplate_cache[label] = {
+        label = label,
+        gui = gui,
+        text = label.Text,
+        adornee = (gui:IsA("BillboardGui") and gui.Adornee) or gui.Parent,
+    }
+    label:GetPropertyChangedSignal("Text"):Connect(function()
+        if nameplate_cache[label] then
+            nameplate_cache[label].text = label.Text
+        end
+    end)
+    gui:GetPropertyChangedSignal("Adornee"):Connect(function()
+        if nameplate_cache[label] and gui:IsA("BillboardGui") then
+            nameplate_cache[label].adornee = gui.Adornee
+        end
+    end)
+end
+
+-- scan awal nameplate di workspace (sekali di start)
+safe_call(function()
+    for _, d in ipairs(Workspace:GetDescendants()) do
+        if d:IsA("TextLabel") then
+            register_nameplate(d)
+        end
+    end
+end)
+
+Workspace.DescendantAdded:Connect(function(d)
+    if d:IsA("TextLabel") then
+        register_nameplate(d)
+    end
+end)
+
+local function find_player_by_name(nm)
+    if not nm or nm == "" then return nil end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p.Name == nm or p.DisplayName == nm then
+            return p
+        end
+    end
+    return nil
+end
+
+local function match_nameplate_owner(model, head)
+    local head_pos = head and head.Position
+    for label, data in pairs(nameplate_cache) do
+        if label.Parent == nil then
+            nameplate_cache[label] = nil
+        else
+            local txt = clean_name_text(data.text)
+            if txt ~= "" then
+                local ad = data.adornee
+                local match = false
+                if ad and ad ~= model then
+                    if typeof(ad) == "Instance" then
+                        if ad:IsDescendantOf(model) or ad == head then
+                            match = true
+                        elseif head_pos and ad:IsA("BasePart") then
+                            local dp = ad.Position - head_pos
+                            if dp.Magnitude < 7 then
+                                match = true
+                            end
+                        end
+                    end
+                end
+                if match then
+                    local p = find_player_by_name(txt)
+                    if not p then
+                        for _, pl in ipairs(Players:GetPlayers()) do
+                            if pl.Name ~= "" and (string.find(txt, pl.Name, 1, true) or string.find(txt, pl.DisplayName, 1, true)) then
+                                p = pl
+                                break
+                            end
+                        end
+                    end
+                    if p then return p end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- =========================================================
+-- OWNER & TEAM RESOLVER (cache per model)
+-- =========================================================
+local function resolve_model_owner(model, head)
+    -- 1. Attribute / child value di model & descendant utama
+    local scan_objs = { model, head }
+    local hrp = model:FindFirstChild("HumanoidRootPart")
+    local hb = model:FindFirstChild("Hitbox")
+    local torso = model:FindFirstChild("Torso")
+    scan_objs[#scan_objs + 1] = hrp
+    scan_objs[#scan_objs + 1] = hb
+    scan_objs[#scan_objs + 1] = torso
+
+    for _, obj in ipairs(scan_objs) do
+        if obj then
+            local ok, attrs = pcall(function() return obj:GetAttributes() end)
+            if ok and attrs then
+                for k, v in pairs(attrs) do
+                    local kl = string.lower(k)
+                    if kl:find("userid") or kl:find("player") or kl:find("owner") then
+                        if typeof(v) == "number" then
+                            local p = Players:GetPlayerByUserId(v)
+                            if p then return p end
+                        elseif typeof(v) == "Instance" and v:IsA("Player") then
+                            return v
+                        elseif type(v) == "string" and v ~= "" then
+                            local p = find_player_by_name(v)
+                            if p then return p end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 2. Reference dari object Player
+    for _, p in ipairs(Players:GetPlayers()) do
+        local ok, attrs = pcall(function() return p:GetAttributes() end)
+        if ok and attrs then
+            for _, v in pairs(attrs) do
+                if v == model or v == head then return p end
+            end
+        end
+        for _, c in ipairs(p:GetChildren()) do
+            if c == model or c == head then return p end
+        end
+    end
+
+    -- 3. Nameplate BillBoard / TextLabel
+    local p_np = match_nameplate_owner(model, head)
+    if p_np then return p_np end
+
+    -- 4. Descendant StringValue/ObjectValue bernama player/owner/team
+    for _, v in ipairs(model:GetDescendants()) do
+        if v:IsA("StringValue") then
+            local nl = string.lower(v.Name)
+            if nl:find("name") or nl:find("player") or nl:find("owner") then
+                local p = find_player_by_name(v.Value)
+                if p then return p end
+            end
+        elseif v:IsA("ObjectValue") then
+            if v.Value and v.Value:IsA("Player") then
+                return v.Value
+            end
+        end
+    end
+
+    return nil
+end
+
+local function resolve_is_teammate(model, head)
+    if not CONFIG.teammate_check or not LocalPlayer then return false end
+
+    local owner = resolve_model_owner(model, head)
+    if owner then
+        if owner == LocalPlayer then return false end
+        if same_team_player(owner, LocalPlayer) then
+            return true
+        end
+        return false
+    end
+
+    -- Fallback: attribute/child Team pada model
+    local lp_team = get_team_name(LocalPlayer.Team)
+    local lp_tc = LocalPlayer.TeamColor
+
+    local check_objs = { model, head, model:FindFirstChild("Hitbox"), model:FindFirstChild("Torso"), model:FindFirstChild("HumanoidRootPart") }
+    for _, obj in ipairs(check_objs) do
+        if obj then
+            local ok, attrs = pcall(function() return obj:GetAttributes() end)
+            if ok and attrs then
+                for k, v in pairs(attrs) do
+                    local kl = string.lower(k)
+                    if kl:find("team") then
+                        if type(v) == "string" and lp_team and v == lp_team then return true end
+                        if typeof(v) == "number" and lp_tc and v == lp_tc.Number then return true end
+                        if typeof(v) == "Color3" and lp_tc and v == lp_tc.Color then return true end
+                    end
+                end
+            end
+        end
+    end
+
+    for _, v in ipairs(model:GetDescendants()) do
+        if v:IsA("StringValue") and string.lower(v.Name):find("team") then
+            if lp_team and v.Value == lp_team then return true end
+        elseif (v:IsA("NumberValue") or v:IsA("IntValue")) and string.lower(v.Name):find("team") then
+            if lp_tc and v.Value == lp_tc.Number then return true end
+        end
+    end
+
+    return false
+end
+
+-- =========================================================
+-- LIGHTING MANAGER (Fullbright + No Fog)
+-- =========================================================
+local function save_lighting()
+    orig_lighting.brightness = Lighting.Brightness
+    orig_lighting.ambient = Lighting.Ambient
+    orig_lighting.outdoor = Lighting.OutdoorAmbient
+    orig_lighting.color_shift_top = Lighting.ColorShift_Top
+    orig_lighting.fog_start = Lighting.FogStart
+    orig_lighting.fog_end = Lighting.FogEnd
+    orig_lighting.clock_time = Lighting.ClockTime
+end
+
+local function apply_lighting()
+    if CONFIG.fullbright_enabled then
+        local b = CONFIG.fullbright_brightness
+        Lighting.Brightness = b
+        Lighting.Ambient = Color3.fromRGB(180, 180, 180)
+        Lighting.OutdoorAmbient = Color3.fromRGB(180, 180, 180)
+        Lighting.ColorShift_Top = Color3.fromRGB(180, 180, 180)
+        Lighting.ClockTime = 14
+    else
+        if orig_lighting.brightness then
+            Lighting.Brightness = orig_lighting.brightness
+            Lighting.Ambient = orig_lighting.ambient
+            Lighting.OutdoorAmbient = orig_lighting.outdoor
+            Lighting.ColorShift_Top = orig_lighting.color_shift_top
+            Lighting.ClockTime = orig_lighting.clock_time
+        end
+    end
+
+    if CONFIG.no_fog_enabled then
+        Lighting.FogStart = 0
+        Lighting.FogEnd = 100000
+    else
+        if orig_lighting.fog_start then
+            Lighting.FogStart = orig_lighting.fog_start
+            Lighting.FogEnd = orig_lighting.fog_end
+        end
+    end
+end
+
+save_lighting()
+apply_lighting()
+
+-- =========================================================
+-- ESP (Distance Only, No Draw Line) + CHAMS
+-- =========================================================
+local function create_esp(model, head)
+    local billboard = Instance.new("BillboardGui")
+    billboard.Name = "ESP_Dist"
+    billboard.Size = UDim2.new(0, 80, 0, 24)
+    billboard.StudsOffset = Vector3.new(0, 2.6, 0)
+    billboard.AlwaysOnTop = true
+    billboard.Adornee = head
+    billboard.Parent = Workspace
+
+    local label = Instance.new("TextLabel")
+    label.Name = "DistLabel"
+    label.Size = UDim2.new(1, 0, 1, 0)
+    label.BackgroundTransparency = 1
+    label.TextColor3 = CONFIG.esp_color
+    label.TextStrokeTransparency = math.clamp(CONFIG.esp_transparency - 0.1, 0, 1)
+    label.TextTransparency = CONFIG.esp_transparency
+    label.TextSize = 14
+    label.Font = Enum.Font.Code
+    label.Text = "0m"
+    label.Parent = billboard
+
+    esp_store[model] = { billboard = billboard, label = label }
+end
+
+local function update_esp_style(data)
+    if not data then return end
+    if data.label then
+        data.label.TextTransparency = CONFIG.esp_transparency
+        data.label.TextStrokeTransparency = math.clamp(CONFIG.esp_transparency - 0.1, 0, 1)
+        data.label.TextColor3 = CONFIG.esp_color
+    end
+end
+
+local function destroy_esp(model)
+    local data = esp_store[model]
+    if not data then return end
+    if data.billboard then data.billboard:Destroy() end
+    esp_store[model] = nil
+end
+
+local function create_chams(model)
+    if chams_store[model] then
+        chams_store[model]:Destroy()
+        chams_store[model] = nil
+    end
+    local hl = Instance.new("Highlight")
+    hl.Name = "Chams"
+    hl.Adornee = model
+    hl.FillColor = CONFIG.chams_color
+    hl.FillTransparency = CONFIG.chams_fill_transparency
+    hl.OutlineColor = CONFIG.chams_outline_color
+    hl.OutlineTransparency = 0
+    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    hl.Parent = Workspace
+    chams_store[model] = hl
+end
+
+local function update_chams_style(hl)
+    if not hl then return end
+    hl.FillColor = CONFIG.chams_color
+    hl.OutlineColor = CONFIG.chams_outline_color
+    hl.FillTransparency = CONFIG.chams_fill_transparency
+end
+
+local function destroy_chams(model)
+    local hl = chams_store[model]
+    if hl then
+        hl:Destroy()
+        chams_store[model] = nil
+    end
+end
+
+-- =========================================================
+-- FOV CIRCLE
+-- =========================================================
+local function create_fov_circle()
+    if fov_circle then return end
+    if Drawing and Drawing.new then
+        local circle = Drawing.new("Circle")
+        circle.Radius = CONFIG.silent_aim_fov
+        circle.Color = CONFIG.fov_circle_color
+        circle.Thickness = 1.5
+        circle.Filled = false
+        circle.Transparency = 0.85
+        circle.Visible = CONFIG.silent_aim_enabled and CONFIG.fov_circle_enabled
+        fov_circle = circle
+    else
+        local gui = Instance.new("ScreenGui")
+        gui.Name = "HellmetFOVGui"
+        gui.IgnoreGuiInset = true
+        gui.ResetOnSpawn = false
+        gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+        local frame = Instance.new("Frame")
+        frame.Name = "FOVCircle"
+        frame.BackgroundTransparency = 1
+        frame.AnchorPoint = Vector2.new(0.5, 0.5)
+        frame.Position = UDim2.new(0.5, 0, 0.5, 0)
+        frame.Parent = gui
+
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(1, 0)
+        corner.Parent = frame
+
+        local stroke = Instance.new("UIStroke")
+        stroke.Color = CONFIG.fov_circle_color
+        stroke.Thickness = 1.5
+        stroke.Transparency = 0.15
+        stroke.Parent = frame
+
+        fov_circle = { gui = gui, frame = frame, stroke = stroke }
+    end
+end
+
+local function update_fov_circle()
+    if not fov_circle then return end
+    local cam = Workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(800, 600)
+    local radius_px = math.tan(math.rad(CONFIG.silent_aim_fov)) * (vp.Y * 0.5)
+    local visible = CONFIG.silent_aim_enabled and CONFIG.fov_circle_enabled
+
+    if Drawing and Drawing.new and fov_circle.Radius ~= nil then
+        fov_circle.Position = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+        fov_circle.Radius = radius_px
+        fov_circle.Color = CONFIG.fov_circle_color
+        fov_circle.Visible = visible
+    elseif type(fov_circle) == "table" and fov_circle.frame then
+        fov_circle.frame.Size = UDim2.new(0, radius_px * 2, 0, radius_px * 2)
+        fov_circle.frame.Visible = visible
+        fov_circle.stroke.Color = CONFIG.fov_circle_color
+    end
+end
+
+local function destroy_fov_circle()
+    if not fov_circle then return end
+    if Drawing and Drawing.new and fov_circle.Remove then
+        pcall(function() fov_circle:Remove() end)
+    elseif type(fov_circle) == "table" and fov_circle.gui then
+        fov_circle.gui:Destroy()
+    end
+    fov_circle = nil
+end
+
+-- =========================================================
+-- CHARACTER SCAN & LOCAL MODEL DETECTION
+-- =========================================================
+local function find_head_fast(model)
+    local p = model:FindFirstChild("Head")
+    if p and p:IsA("BasePart") then return p end
+    for _, v in ipairs(model:GetChildren()) do
+        if v:IsA("BasePart") and v.Name == "Head" then return v end
+    end
+    return nil
+end
+
+local function detect_local_model(models, cam)
+    if LocalPlayer.Character then
+        for _, m in ipairs(models) do
+            if m == LocalPlayer.Character then return m end
+        end
+    end
+    if cam and cam.CameraSubject then
+        local subj = cam.CameraSubject
+        for _, m in ipairs(models) do
+            if subj == m or subj:IsDescendantOf(m) then
+                return m
+            end
+        end
+    end
+    -- FPS: model yang Head-nya paling dekat dengan kamera
+    if cam then
+        local cam_pos = cam.CFrame.Position
+        local best_m = nil
+        local best_d = 7.0
+        for _, m in ipairs(models) do
+            local h = model_cache[m] and model_cache[m].head
+            if h and h.Parent then
+                local d = (h.Position - cam_pos).Magnitude
+                if d < best_d then
+                    best_d = d
+                    best_m = m
+                end
+            end
+        end
+        return best_m
+    end
+    return nil
+end
+
+-- =========================================================
+-- UPDATE VISUALS (throttled, cached owner/head/team)
+-- =========================================================
+local function update_visuals(now)
+    local cam = Workspace.CurrentCamera
+    if cam then
+        cached_look_vector = cam.CFrame.LookVector
+    end
+
+    local models = {}
+    for _, v in ipairs(Workspace:GetChildren()) do
+        if v.Name == "Character" and v:IsA("Model") then
+            models[#models + 1] = v
+        end
+    end
+
+    -- update / validasi cache head & owner secara berkala
+    local active_set = {}
+    for _, model in ipairs(models) do
+        active_set[model] = true
+        local entry = model_cache[model]
+        if not entry then
+            entry = {
+                head = nil,
+                owner = nil,
+                owner_checked = 0,
+                is_team = false,
+                last_pos = Vector3.zero,
+            }
+            model_cache[model] = entry
+        end
+
+        if not entry.head or not entry.head.Parent then
+            entry.head = find_head_fast(model)
+        end
+
+        local head = entry.head
+        if head then
+            entry.last_pos = head.Position
+        end
+
+        -- owner/team scan tiap 2.5 detik atau jika belum ada
+        if (now - entry.owner_checked) > 2.5 or entry.owner == nil then
+            entry.owner_checked = now
+            entry.owner = resolve_model_owner(model, head)
+            if entry.owner then
+                entry.is_team = same_team_player(entry.owner, LocalPlayer) and entry.owner ~= LocalPlayer
+            else
+                entry.is_team = resolve_is_teammate(model, head)
+            end
+        end
+    end
+
+    -- bersihkan cache model yang hilang
+    for model, entry in pairs(model_cache) do
+        if not active_set[model] or model.Parent == nil then
+            model_cache[model] = nil
+            destroy_esp(model)
+            destroy_chams(model)
+        end
+    end
+
+    local_model_ref = detect_local_model(models, cam)
+
+    local new_heads = {}
+    local cam_pos = cam and cam.CFrame.Position or Vector3.zero
+
+    for _, model in ipairs(models) do
+        local entry = model_cache[model]
+        local head = entry and entry.head
+        local is_local = (model == local_model_ref)
+        local is_team = entry and entry.is_team
+
+        if not is_local and not is_team and head then
+            new_heads[#new_heads + 1] = head.Position
+
+            -- ESP jarak
+            if CONFIG.esp_enabled then
+                local data = esp_store[model]
+                if not data or not data.billboard.Parent then
+                    create_esp(model, head)
+                    data = esp_store[model]
+                else
+                    if data.billboard.Adornee ~= head then
+                        data.billboard.Adornee = head
+                    end
+                end
+                if data and data.label then
+                    local dist = (cam_pos - head.Position).Magnitude
+                    data.label.Text = string.format("%dm", math.floor(dist + 0.5))
+                end
+            else
+                if esp_store[model] then destroy_esp(model) end
+            end
+
+            -- Chams
+            if CONFIG.chams_enabled then
+                local hl = chams_store[model]
+                if not hl or not hl.Parent then
+                    create_chams(model)
+                else
+                    if hl.Adornee ~= model then hl.Adornee = model end
+                end
+            else
+                if chams_store[model] then destroy_chams(model) end
+            end
+        else
+            if esp_store[model] then destroy_esp(model) end
+            if chams_store[model] then destroy_chams(model) end
+        end
+    end
+
+    cached_enemy_heads = new_heads
+end
+
+-- =========================================================
+-- SILENT AIM HOOK (pure math, tanpa colon method)
+-- =========================================================
+local function compute_redirect_dir(origin, orig_dir)
+    local view_dir = orig_dir
+    local vm = view_dir.Magnitude
+    if vm < 0.001 then
+        view_dir = cached_look_vector
+        vm = view_dir.Magnitude
+        if vm < 0.001 then return nil end
+    end
+    local vx, vy, vz = view_dir.X / vm, view_dir.Y / vm, view_dir.Z / vm
+
+    local best_pos = nil
+    local best_angle = math.rad(CONFIG.silent_aim_fov)
+    local heads = cached_enemy_heads
+
+    for i = 1, #heads do
+        local pos = heads[i]
+        local tx, ty, tz = pos.X - origin.X, pos.Y - origin.Y, pos.Z - origin.Z
+        local dist = math.sqrt(tx * tx + ty * ty + tz * tz)
+        if dist > 1 then
+            local dx, dy, dz = tx / dist, ty / dist, tz / dist
+            local dot = vx * dx + vy * dy + vz * dz
+            if dot > 1 then dot = 1 elseif dot < -1 then dot = -1 end
+            local angle = math.acos(dot)
+            if angle < best_angle then
+                best_angle = angle
+                best_pos = pos
+            end
+        end
+    end
+
+    if not best_pos then return nil end
+
+    local bx, by, bz = best_pos.X - origin.X, best_pos.Y - origin.Y, best_pos.Z - origin.Z
+    local bm = math.sqrt(bx * bx + by * by + bz * bz)
+    if bm < 0.001 then return nil end
+    return Vector3.new(bx / bm, by / bm, bz / bm)
+end
+
+local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+local gf = remotes and remotes:FindFirstChild("GunFire")
+
+if gf and hookmetamethod then
+    -- Catatan evasion: hookmetamethod hanya intercept gf+FireServer, bebas namecall internal (cache Vector3), argumen dioper eksplisit a1..a5. Terdeteksi jika server membandingkan sudut FireServer vs LookVector.
+    local old_namecall
+    old_namecall = hookmetamethod(game, "__namecall", function(self, ...)
+        local method = getnamecallmethod()
+        if self == gf and method == "FireServer" then
+            if CONFIG.silent_aim_enabled then
+                local a1, a2, a3, a4, a5 = ...
+                if typeof(a2) == "Vector3" and type(a3) == "table" and typeof(a3[1]) == "Vector3" then
+                    local new_dir = compute_redirect_dir(a2, a3[1])
+                    if new_dir then
+                        local cloned = {}
+                        for k, v in pairs(a3) do
+                            cloned[k] = v
+                        end
+                        cloned[1] = new_dir
+                        return old_namecall(self, a1, a2, cloned, a4, a5)
+                    end
+                end
+                return old_namecall(self, a1, a2, a3, a4, a5)
+            end
+            return old_namecall(self, ...)
+        end
+        return old_namecall(self, ...)
+    end)
+end
+
+-- =========================================================
+-- UI SYSTEM (Draggable, Mobile Friendly)
+-- =========================================================
+local function make_draggable_frame(frame, drag_bar, on_tap)
+    local dragging = false
+    local drag_start = nil
+    local frame_start = nil
+    local moved = false
+
+    drag_bar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            moved = false
+            drag_start = input.Position
+            frame_start = frame.Position
+        end
+    end)
+
+    UserInputService.InputChanged:Connect(function(input)
+        if not dragging then return end
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            local delta = input.Position - drag_start
+            if math.abs(delta.X) > 6 or math.abs(delta.Y) > 6 then
+                moved = true
+            end
+            if moved and frame_start then
+                frame.Position = UDim2.new(
+                    frame_start.X.Scale, frame_start.X.Offset + delta.X,
+                    frame_start.Y.Scale, frame_start.Y.Offset + delta.Y
+                )
+            end
+        end
+    end)
+
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            if dragging then
+                dragging = false
+                if not moved and on_tap then
+                    on_tap()
+                end
+            end
+        end
+    end)
+end
+
+local function build_toggle_row(parent, layout_order, title_text, initial_state, callback)
+    local row = Instance.new("Frame")
+    row.Name = "Row_" .. title_text
+    row.Size = UDim2.new(1, 0, 0, 40)
+    row.BackgroundColor3 = Color3.fromRGB(32, 34, 42)
+    row.BackgroundTransparency = 0.35
+    row.BorderSizePixel = 0
+    row.LayoutOrder = layout_order
+    row.Parent = parent
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 8)
+    corner.Parent = row
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -70, 1, 0)
+    lbl.Position = UDim2.new(0, 12, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = title_text
+    lbl.TextColor3 = Color3.fromRGB(235, 235, 240)
+    lbl.TextSize = 15
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = row
+
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, 52, 0, 26)
+    btn.Position = UDim2.new(1, -62, 0.5, -13)
+    btn.BackgroundColor3 = initial_state and Color3.fromRGB(70, 190, 110) or Color3.fromRGB(75, 78, 90)
+    btn.BorderSizePixel = 0
+    btn.Text = ""
+    btn.AutoButtonColor = false
+    btn.Parent = row
+
+    local bcorner = Instance.new("UICorner")
+    bcorner.CornerRadius = UDim.new(1, 0)
+    bcorner.Parent = btn
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.new(0, 22, 0, 22)
+    knob.Position = initial_state and UDim2.new(1, -24, 0.5, -11) or UDim2.new(0, 2, 0.5, -11)
+    knob.BackgroundColor3 = Color3.fromRGB(245, 245, 250)
+    knob.BorderSizePixel = 0
+    knob.Parent = btn
+
+    local kcorner = Instance.new("UICorner")
+    kcorner.CornerRadius = UDim.new(1, 0)
+    kcorner.Parent = knob
+
+    local state = initial_state
+    btn.MouseButton1Click:Connect(function()
+        state = not state
+        btn.BackgroundColor3 = state and Color3.fromRGB(70, 190, 110) or Color3.fromRGB(75, 78, 90)
+        knob.Position = state and UDim2.new(1, -24, 0.5, -11) or UDim2.new(0, 2, 0.5, -11)
+        callback(state)
+    end)
+
+    return row
+end
+
+local function build_slider_row(parent, layout_order, title_text, min_val, max_val, initial_val, is_int, callback)
+    local row = Instance.new("Frame")
+    row.Name = "Row_" .. title_text
+    row.Size = UDim2.new(1, 0, 0, 52)
+    row.BackgroundColor3 = Color3.fromRGB(32, 34, 42)
+    row.BackgroundTransparency = 0.35
+    row.BorderSizePixel = 0
+    row.LayoutOrder = layout_order
+    row.Parent = parent
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 8)
+    corner.Parent = row
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -90, 0, 22)
+    lbl.Position = UDim2.new(0, 12, 0, 4)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = title_text
+    lbl.TextColor3 = Color3.fromRGB(235, 235, 240)
+    lbl.TextSize = 14
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = row
+
+    local val_lbl = Instance.new("TextLabel")
+    val_lbl.Size = UDim2.new(0, 80, 0, 22)
+    val_lbl.Position = UDim2.new(1, -90, 0, 4)
+    val_lbl.BackgroundTransparency = 1
+    val_lbl.Text = tostring(initial_val)
+    val_lbl.TextColor3 = Color3.fromRGB(160, 190, 255)
+    val_lbl.TextSize = 14
+    val_lbl.Font = Enum.Font.GothamMedium
+    val_lbl.TextXAlignment = Enum.TextXAlignment.Right
+    val_lbl.Parent = row
+
+    local bar = Instance.new("TextButton")
+    bar.Size = UDim2.new(1, -24, 0, 18)
+    bar.Position = UDim2.new(0, 12, 0, 28)
+    bar.BackgroundColor3 = Color3.fromRGB(60, 63, 75)
+    bar.BorderSizePixel = 0
+    bar.Text = ""
+    bar.AutoButtonColor = false
+    bar.Parent = row
+
+    local bcorner = Instance.new("UICorner")
+    bcorner.CornerRadius = UDim.new(1, 0)
+    bcorner.Parent = bar
+
+    local fill = Instance.new("Frame")
+    fill.Size = UDim2.new(0, 0, 1, 0)
+    fill.BackgroundColor3 = Color3.fromRGB(90, 150, 240)
+    fill.BorderSizePixel = 0
+    fill.Parent = bar
+
+    local fcorner = Instance.new("UICorner")
+    fcorner.CornerRadius = UDim.new(1, 0)
+    fcorner.Parent = fill
+
+    local current_val = initial_val
+
+    local function set_from_alpha(alpha)
+        alpha = math.clamp(alpha, 0, 1)
+        local raw = min_val + (max_val - min_val) * alpha
+        if is_int then raw = math.floor(raw + 0.5) end
+        current_val = raw
+        fill.Size = UDim2.new(alpha, 0, 1, 0)
+        if is_int then
+            val_lbl.Text = tostring(math.floor(raw))
+        else
+            val_lbl.Text = string.format("%.2f", raw)
+        end
+        callback(raw)
+    end
+
+    local function update_from_pos(x_pos)
+        local abs_pos = bar.AbsolutePosition.X
+        local abs_size = bar.AbsoluteSize.X
+        if abs_size > 0 then
+            set_from_alpha((x_pos - abs_pos) / abs_size)
+        end
+    end
+
+    local function init_fill()
+        local alpha = (initial_val - min_val) / (max_val - min_val)
+        fill.Size = UDim2.new(math.clamp(alpha, 0, 1), 0, 1, 0)
+    end
+    init_fill()
+
+    local dragging = false
+    bar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            update_from_pos(input.Position.X)
+        end
+    end)
+
+    UserInputService.InputChanged:Connect(function(input)
+        if not dragging then return end
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            update_from_pos(input.Position.X)
+        end
+    end)
+
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+
+    return row
+end
+
+local function build_ui()
+    if ui_built then return end
+    ui_built = true
+
+    local player_gui = LocalPlayer:WaitForChild("PlayerGui")
+
+    ui_gui = Instance.new("ScreenGui")
+    ui_gui.Name = "HellmetControlUI"
+    ui_gui.IgnoreGuiInset = true
+    ui_gui.ResetOnSpawn = false
+    ui_gui.DisplayOrder = 999
+    ui_gui.Parent = player_gui
+
+    -- Floating draggable toggle button
+    ui_toggle_btn = Instance.new("TextButton")
+    ui_toggle_btn.Name = "ToggleButton"
+    ui_toggle_btn.Size = UDim2.new(0, 50, 0, 50)
+    ui_toggle_btn.Position = UDim2.new(0, 18, 0, 110)
+    ui_toggle_btn.BackgroundColor3 = Color3.fromRGB(24, 26, 34)
+    ui_toggle_btn.BackgroundTransparency = 0.1
+    ui_toggle_btn.Text = "R"
+    ui_toggle_btn.TextColor3 = Color3.fromRGB(255, 90, 90)
+    ui_toggle_btn.TextSize = 22
+    ui_toggle_btn.Font = Enum.Font.GothamBold
+    ui_toggle_btn.AutoButtonColor = false
+    ui_toggle_btn.Active = true
+    ui_toggle_btn.Parent = ui_gui
+
+    local t_corner = Instance.new("UICorner")
+    t_corner.CornerRadius = UDim.new(0, 14)
+    t_corner.Parent = ui_toggle_btn
+
+    local t_stroke = Instance.new("UIStroke")
+    t_stroke.Color = Color3.fromRGB(255, 90, 90)
+    t_stroke.Thickness = 1.5
+    t_stroke.Transparency = 0.3
+    t_stroke.Parent = ui_toggle_btn
+
+    -- Main panel
+    ui_panel = Instance.new("Frame")
+    ui_panel.Name = "MainPanel"
+    ui_panel.Size = UDim2.new(0, 292, 0, 430)
+    ui_panel.Position = UDim2.new(0, 78, 0, 70)
+    ui_panel.BackgroundColor3 = Color3.fromRGB(18, 19, 25)
+    ui_panel.BackgroundTransparency = 0.08
+    ui_panel.BorderSizePixel = 0
+    ui_panel.Visible = true
+    ui_panel.Active = true
+    ui_panel.Parent = ui_gui
+
+    local p_corner = Instance.new("UICorner")
+    p_corner.CornerRadius = UDim.new(0, 14)
+    p_corner.Parent = ui_panel
+
+    local p_stroke = Instance.new("UIStroke")
+    p_stroke.Color = Color3.fromRGB(70, 74, 92)
+    p_stroke.Thickness = 1
+    p_stroke.Transparency = 0.3
+    p_stroke.Parent = ui_panel
+
+    -- Header (drag handle)
+    local header = Instance.new("Frame")
+    header.Name = "Header"
+    header.Size = UDim2.new(1, 0, 0, 42)
+    header.BackgroundColor3 = Color3.fromRGB(28, 30, 40)
+    header.BackgroundTransparency = 0.15
+    header.BorderSizePixel = 0
+    header.Active = true
+    header.Parent = ui_panel
+
+    local h_corner = Instance.new("UICorner")
+    h_corner.CornerRadius = UDim.new(0, 14)
+    h_corner.Parent = header
+
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -60, 1, 0)
+    title.Position = UDim2.new(0, 14, 0, 0)
+    title.BackgroundTransparency = 1
+    title.Text = "HELLMET MENU"
+    title.TextColor3 = Color3.fromRGB(245, 245, 250)
+    title.TextSize = 15
+    title.Font = Enum.Font.GothamBold
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = header
+
+    local hide_btn = Instance.new("TextButton")
+    hide_btn.Size = UDim2.new(0, 34, 0, 30)
+    hide_btn.Position = UDim2.new(1, -40, 0.5, -15)
+    hide_btn.BackgroundColor3 = Color3.fromRGB(55, 58, 72)
+    hide_btn.BackgroundTransparency = 0.2
+    hide_btn.Text = "-"
+    hide_btn.TextColor3 = Color3.fromRGB(235, 235, 240)
+    hide_btn.TextSize = 18
+    hide_btn.Font = Enum.Font.GothamBold
+    hide_btn.AutoButtonColor = false
+    hide_btn.Active = true
+    hide_btn.Parent = header
+
+    local hb_corner = Instance.new("UICorner")
+    hb_corner.CornerRadius = UDim.new(0, 8)
+    hb_corner.Parent = hide_btn
+
+    hide_btn.MouseButton1Click:Connect(function()
+        ui_panel.Visible = false
+    end)
+
+    -- Scroll body
+    local body = Instance.new("ScrollingFrame")
+    body.Name = "Body"
+    body.Size = UDim2.new(1, -16, 1, -54)
+    body.Position = UDim2.new(0, 8, 0, 48)
+    body.BackgroundTransparency = 1
+    body.BorderSizePixel = 0
+    body.ScrollBarThickness = 4
+    body.ScrollBarImageColor3 = Color3.fromRGB(120, 125, 145)
+    body.CanvasSize = UDim2.new(0, 0, 0, 0)
+    body.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    body.ScrollingEnabled = true
+    body.Active = true
+    body.Parent = ui_panel
+
+    local list = Instance.new("UIListLayout")
+    list.Padding = UDim.new(0, 6)
+    list.SortOrder = Enum.SortOrder.LayoutOrder
+    list.Parent = body
+
+    local pad = Instance.new("UIPadding")
+    pad.PaddingTop = UDim.new(0, 4)
+    pad.PaddingBottom = UDim.new(0, 8)
+    pad.PaddingLeft = UDim.new(0, 2)
+    pad.PaddingRight = UDim.new(0, 2)
+    pad.Parent = body
+
+    -- SECTION: VISUAL
+    local sec1 = Instance.new("TextLabel")
+    sec1.Size = UDim2.new(1, 0, 0, 24)
+    sec1.BackgroundTransparency = 1
+    sec1.Text = "VISUAL"
+    sec1.TextColor3 = Color3.fromRGB(140, 150, 175)
+    sec1.TextSize = 12
+    sec1.Font = Enum.Font.GothamBold
+    sec1.TextXAlignment = Enum.TextXAlignment.Left
+    sec1.LayoutOrder = 1
+    sec1.Parent = body
+
+    build_toggle_row(body, 2, "ESP (Jarak)", CONFIG.esp_enabled, function(v)
+        CONFIG.esp_enabled = v
+        if not v then
+            for m in pairs(esp_store) do destroy_esp(m) end
+        end
+    end)
+
+    build_slider_row(body, 3, "ESP Transparency", 0.05, 0.95, CONFIG.esp_transparency, false, function(v)
+        CONFIG.esp_transparency = v
+        CONFIG.chams_fill_transparency = math.clamp(v + 0.25, 0.1, 0.9)
+        for _, data in pairs(esp_store) do update_esp_style(data) end
+        for _, hl in pairs(chams_store) do update_chams_style(hl) end
+    end)
+
+    build_toggle_row(body, 4, "Chams (Highlight)", CONFIG.chams_enabled, function(v)
+        CONFIG.chams_enabled = v
+        if not v then
+            for m in pairs(chams_store) do destroy_chams(m) end
+        end
+    end)
+
+    build_toggle_row(body, 5, "Fullbright", CONFIG.fullbright_enabled, function(v)
+        CONFIG.fullbright_enabled = v
+        apply_lighting()
+    end)
+
+    build_slider_row(body, 6, "Brightness", 0.5, 5.0, CONFIG.fullbright_brightness, false, function(v)
+        CONFIG.fullbright_brightness = v
+        apply_lighting()
+    end)
+
+    build_toggle_row(body, 7, "No Fog", CONFIG.no_fog_enabled, function(v)
+        CONFIG.no_fog_enabled = v
+        apply_lighting()
+    end)
+
+    -- SECTION: COMBAT
+    local sec2 = Instance.new("TextLabel")
+    sec2.Size = UDim2.new(1, 0, 0, 24)
+    sec2.BackgroundTransparency = 1
+    sec2.Text = "SILENT AIM"
+    sec2.TextColor3 = Color3.fromRGB(140, 150, 175)
+    sec2.TextSize = 12
+    sec2.Font = Enum.Font.GothamBold
+    sec2.TextXAlignment = Enum.TextXAlignment.Left
+    sec2.LayoutOrder = 8
+    sec2.Parent = body
+
+    build_toggle_row(body, 9, "Silent Aim", CONFIG.silent_aim_enabled, function(v)
+        CONFIG.silent_aim_enabled = v
+        update_fov_circle()
+    end)
+
+    build_toggle_row(body, 10, "Show FOV", CONFIG.fov_circle_enabled, function(v)
+        CONFIG.fov_circle_enabled = v
+        update_fov_circle()
+    end)
+
+    build_slider_row(body, 11, "FOV (deg)", 10, 180, CONFIG.silent_aim_fov, true, function(v)
+        CONFIG.silent_aim_fov = v
+        update_fov_circle()
+    end)
+
+    -- Dragging untuk panel dan tombol toggle
+    make_draggable_frame(ui_panel, header, nil)
+    make_draggable_frame(ui_toggle_btn, ui_toggle_btn, function()
+        ui_panel.Visible = not ui_panel.Visible
+    end)
+end
+
+-- =========================================================
+-- MAIN LOOP (RenderStepped ringan + throttle visual)
+-- =========================================================
+local frame_acc = 0
+local light_acc = 0
+local render_conn = RunService.RenderStepped:Connect(function(dt)
+    local now = tick()
+    frame_acc = frame_acc + dt
+    light_acc = light_acc + dt
+
+    -- FOV circle update tiap frame (murah)
+    update_fov_circle()
+
+    -- Lighting re-apply berkala (jaga-jaga game override)
+    if light_acc >= 0.5 then
+        light_acc = 0
+        apply_lighting()
+    end
+
+    -- Visual update throttled ~6.6Hz-10Hz (hemat CPU mobile)
+    if frame_acc >= 0.15 then
+        frame_acc = 0
+        update_visuals(now)
+    end
+end)
+
+-- =========================================================
+-- UNLOAD
+-- =========================================================
+local function unload()
+    if render_conn then render_conn:Disconnect() end
+    for m in pairs(esp_store) do destroy_esp(m) end
+    for m in pairs(chams_store) do destroy_chams(m) end
+    destroy_fov_circle()
+
+    if orig_lighting.brightness then
+        Lighting.Brightness = orig_lighting.brightness
+        Lighting.Ambient = orig_lighting.ambient
+        Lighting.OutdoorAmbient = orig_lighting.outdoor
+        Lighting.ColorShift_Top = orig_lighting.color_shift_top
+        Lighting.FogStart = orig_lighting.fog_start
+        Lighting.FogEnd = orig_lighting.fog_end
+        Lighting.ClockTime = orig_lighting.clock_time
+    end
+
+    if ui_gui then
+        ui_gui:Destroy()
+        ui_gui = nil
+        ui_panel = nil
+        ui_toggle_btn = nil
+        ui_built = false
+    end
+
+    CONFIG.esp_enabled = false
+    CONFIG.chams_enabled = false
+    CONFIG.fullbright_enabled = false
+    CONFIG.no_fog_enabled = false
+    CONFIG.silent_aim_enabled = false
+    CONFIG.fov_circle_enabled = false
+end
+
+-- Build UI & FOV circle setelah siap
+create_fov_circle()
+task.spawn(function()
+    safe_call(build_ui)
+end)
+
+_G.hellmet_unload = unload
+_G.hellmet_config = CONFIG
+
+return {
+    unload = unload,
+    config = CONFIG,
+}
