@@ -1,4 +1,5 @@
--- von_chess_v15.lua
+-- von_chess_v16.lua
+-- V16: arrow coordinate fix, cloud-first engine flow, legal-result guard, search and UI optimizations
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -7,17 +8,23 @@ local UIS = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
 local lp = Players.LocalPlayer
 
-local SAVE_FILE = "von_chess_v15.json"
+-- Stop the previous VON instance before creating new UI/Heartbeat workers.
+if type(_G.von_chess_unload) == "function" then
+    pcall(_G.von_chess_unload)
+end
+
+local SAVE_FILE = "von_chess_v16.json"
+local LEGACY_SAVE_FILE = "von_chess_v15.json"
 
 local CONFIG = {
     engine_enabled = true,
     cloud_enabled = true,
     local_fallback = true,
-    depth = 4,
-    time_ms = 500,
+    depth = 5,
+    time_ms = 900,
     multipv = 3,
-    quiescence_max = 2,
-    cloud_timeout_ms = 2500,
+    quiescence_max = 5,
+    cloud_timeout_ms = 1100,
     cloud_multipv = 3,
     auto_play = false,
     delay_between_moves = 0.6,
@@ -39,14 +46,15 @@ local STATE = {
     last_eval = 0, last_win_prob = 50,
     last_depth = 0, last_nodes = 0, last_nps = 0, last_engine_time = 0,
     last_best = nil, last_multipv = {}, last_source = "none",
-    cloud_result = nil, cloud_result_sig = nil, cloud_pending_sig = nil,
+    cloud_result = nil, cloud_result_sig = nil, cloud_pending_sig = nil, cloud_done_sig = nil,
     last_cloud_applied_sig = "",
-    busy = false, cooldown_until = 0, status_text = "ready",
+    busy = false, cooldown_until = 0, status_text = "ready", turn_text_state = nil,
     move_history = {}, eval_history = {}, phase = "opening", opening = nil,
     fps = 0, scan_time_ms = 0,
     ui = {}, hint_objects = {}, hint_history = {},
     cloud_req_count = 0, cloud_hit_count = 0, cloud_fail_count = 0,
     cloud_last_latency_ms = 0, cloud_rate_backoff_until = 0,
+    cloud_inflight = false, cloud_last_request_at = 0,
     -- castling / ep tracking
     castling = { wk = true, wq = true, bk = true, bq = true },
     king_moved = { w = false, b = false },
@@ -64,12 +72,24 @@ _G.von_chess_config = CONFIG
 -- =========================================================
 local function load_config()
     if not readfile or not isfile then return end
-    local ok, exists = pcall(isfile, SAVE_FILE)
-    if not ok or not exists then return end
-    local ok2, data = pcall(readfile, SAVE_FILE)
+    local source_file = SAVE_FILE
+    local ok, exists = pcall(isfile, source_file)
+    if not ok or not exists then
+        local legacy_ok, legacy_exists = pcall(isfile, LEGACY_SAVE_FILE)
+        if not legacy_ok or not legacy_exists then return end
+        source_file = LEGACY_SAVE_FILE
+    end
+    local ok2, data = pcall(readfile, source_file)
     if not ok2 or type(data) ~= "string" or data == "" then return end
     local ok3, decoded = pcall(function() return HttpService:JSONDecode(data) end)
     if not ok3 or type(decoded) ~= "table" then return end
+    if source_file == LEGACY_SAVE_FILE then
+        -- Upgrade untouched V15 defaults while retaining user-customized values.
+        if decoded.depth == 4 then decoded.depth = 5 end
+        if decoded.time_ms == 500 then decoded.time_ms = 900 end
+        if decoded.quiescence_max == 2 then decoded.quiescence_max = 5 end
+        if decoded.cloud_timeout_ms == 2500 then decoded.cloud_timeout_ms = 1100 end
+    end
     for k, v in pairs(decoded) do
         if CONFIG[k] ~= nil and type(v) == type(CONFIG[k]) then
             CONFIG[k] = v
@@ -218,39 +238,23 @@ local function scan_board_pieces()
     local t0 = now_s()
     local board = get_board()
     if not board then return false end
-    local rect_list = {}
-    for _, sq_name in ipairs(ALL_SQ) do
-        local r = get_square_rect(board, sq_name)
-        if r then rect_list[#rect_list + 1] = {name=sq_name, r=r} end
-    end
-    if #rect_list == 0 then return false end
 
     local found = {}
     for _, ch in ipairs(board:GetDescendants()) do
-        local color_ch, type_ch = ch.Name:match("^[a-h][1-8]_([wb])([pnbrqk])$")
-        if color_ch and type_ch and is_visible_chain(ch, board) then
-            local sz = safe_get(ch, "AbsoluteSize", Vector2.new(0,0))
-            local ps = safe_get(ch, "AbsolutePosition", Vector2.new(0,0))
+        local sq_name, color_ch, type_ch = ch.Name:match("^([a-h][1-8])_([wb])([pnbrqk])$")
+        if sq_name and is_visible_chain(ch, board) then
+            local sz = safe_get(ch, "AbsoluteSize", Vector2.new(0, 0))
             if sz.X >= 4 and sz.Y >= 4 then
-                local cx, cy = ps.X + sz.X * 0.5, ps.Y + sz.Y * 0.5
-                for i = 1, #rect_list do
-                    local item = rect_list[i]
-                    local r = item.r
-                    if cx >= r.x1 - 10 and cx <= r.x2 + 10 and cy >= r.y1 - 10 and cy <= r.y2 + 10 then
-                        local pc = COLOR_MAP[color_ch] and TYPE_MAP[type_ch] or string.lower(TYPE_MAP[type_ch])
-                        found[item.name] = pc
-                        break
-                    end
-                end
+                found[sq_name] = COLOR_MAP[color_ch] and TYPE_MAP[type_ch] or string.lower(TYPE_MAP[type_ch])
             end
         end
     end
 
     local sig_parts = {}
     for y = 8, 1, -1 do
-        local row = ""
-        for x = 1, 8 do row = row .. (found[FILES[x] .. tostring(y)] or ".") end
-        sig_parts[#sig_parts + 1] = row
+        local row = {}
+        for x = 1, 8 do row[x] = found[FILES[x] .. tostring(y)] or "." end
+        sig_parts[#sig_parts + 1] = table.concat(row)
     end
     local sig = table.concat(sig_parts, "/")
 
@@ -583,7 +587,7 @@ local function gen_captures(state)
     local caps = {}
     for _, m in ipairs(pseudo) do
         local cap = state.board[m.ty][m.tx]
-        if cap ~= "" or m.promotion then
+        if cap ~= "" or m.promotion or m.ep then
             local ns = apply_move(state, m)
             if not in_check(ns, state.white_to_move) then caps[#caps + 1] = m end
         end
@@ -621,8 +625,82 @@ local function base_eval_white(state)
     return score
 end
 
+local function profile_adjustment_white(state)
+    local id = CONFIG.profile
+    if id == "universal" then return 0 end
+
+    local b = state.board
+    local score = 0
+    local piece_count = 0
+    for y = 1, 8 do
+        for x = 1, 8 do
+            if b[y][x] ~= "" then piece_count = piece_count + 1 end
+        end
+    end
+    local wkx, wky = find_king(b, true)
+    local bkx, bky = find_king(b, false)
+
+    for y = 1, 8 do
+        for x = 1, 8 do
+            local p = b[y][x]
+            if p ~= "" then
+                local white = p == string.upper(p)
+                local low = string.lower(p)
+                local sign = white and 1 or -1
+
+                if id == "positional" and (low == "n" or low == "b" or low == "p") then
+                    local centrality = 4.5 - (math.abs(4.5 - x) + math.abs(4.5 - y)) * 0.5
+                    score = score + sign * centrality * (low == "p" and 3 or 5)
+                elseif id == "tactical" and (low == "q" or low == "r" or low == "b" or low == "n") then
+                    local attacked = is_attacked(b, x, y, not white)
+                    local defended = is_attacked(b, x, y, white)
+                    if attacked and not defended and low ~= "k" then
+                        score = score - sign * math.min(PVAL[string.upper(p)] * 0.10, 55)
+                    end
+                elseif id == "attacking" and (low == "q" or low == "r" or low == "b" or low == "n") then
+                    local kx, ky = white and bkx or wkx, white and bky or wky
+                    if kx and ky then
+                        local dist = math.max(math.abs(kx - x), math.abs(ky - y))
+                        score = score + sign * math.max(0, 4 - dist) * (low == "q" and 7 or 4)
+                    end
+                elseif id == "defensive" and low == "k" then
+                    local kx, ky = x, y
+                    if is_attacked(b, kx, ky, not white) then score = score - sign * 90 end
+                    for dx = -1, 1 do
+                        for dy = -1, 1 do
+                            if not (dx == 0 and dy == 0) then
+                                local nx, ny = kx + dx, ky + dy
+                                if nx >= 1 and nx <= 8 and ny >= 1 and ny <= 8 then
+                                    local guard = b[ny][nx]
+                                    if guard ~= "" and ((guard == string.upper(guard)) == white) then
+                                        score = score + sign * 4
+                                    end
+                                end
+                            end
+                        end
+                    end
+                elseif id == "endgame" and piece_count <= 12 and low == "k" then
+                    local centrality = 3.5 - math.max(math.abs(4.5 - x), math.abs(4.5 - y))
+                    score = score + sign * centrality * 12
+                end
+            end
+        end
+    end
+
+    if id == "endgame" and piece_count <= 12 then
+        for y = 1, 8 do
+            for x = 1, 8 do
+                local p = b[y][x]
+                if p == "P" then score = score + (y - 2) * 5
+                elseif p == "p" then score = score - (7 - y) * 5 end
+            end
+        end
+    end
+    return score
+end
+
 local function eval(state)
-    local score = base_eval_white(state)
+    local score = base_eval_white(state) + profile_adjustment_white(state)
     local prof = current_profile()
     local bias = prof.bias
     if bias.creative ~= 0 then
@@ -643,10 +721,17 @@ local search_timeout = false
 local search_nodes = 0
 local search_abort = false
 local search_last_yield = 0
+local search_stop_on_cloud_sig = nil
+local search_tt = {}
+local search_tt_count = 0
 
 local function check_search_timeout()
     search_nodes = search_nodes + 1
     if search_nodes % 500 == 0 then
+        if search_stop_on_cloud_sig and STATE.cloud_result_sig == search_stop_on_cloud_sig then
+            search_abort = true
+            return true
+        end
         if search_abort then return true end
         local now = now_s()
         if now - search_start > search_budget_s then search_timeout = true; return true end
@@ -677,7 +762,36 @@ end
 
 local function quiescence(state, alpha, beta, depth)
     if check_search_timeout() then return 0 end
-    if depth >= CONFIG.quiescence_max then return eval(state) end
+
+    local checked = in_check(state, state.white_to_move)
+    if depth >= CONFIG.quiescence_max and not checked then return eval(state) end
+
+    if depth >= CONFIG.quiescence_max + 6 then
+        if not checked then return eval(state) end
+        local evasions = gen_legal_moves(state)
+        if #evasions == 0 then return -(MATE - depth) end
+        local best_evasion = -INF
+        for _, m in ipairs(order_moves(state, evasions)) do
+            local sc = -eval(apply_move(state, m))
+            if sc > best_evasion then best_evasion = sc end
+        end
+        return best_evasion
+    end
+
+    if checked then
+        local evasions = order_moves(state, gen_legal_moves(state))
+        if #evasions == 0 then return -(MATE - depth) end
+        local best = -INF
+        for _, m in ipairs(evasions) do
+            local sc = -quiescence(apply_move(state, m), -beta, -alpha, depth + 1)
+            if search_timeout or search_abort then return 0 end
+            if sc > best then best = sc end
+            if sc > alpha then alpha = sc end
+            if alpha >= beta then break end
+        end
+        return best
+    end
+
     local stand = eval(state)
     if stand >= beta then return beta end
     if stand > alpha then alpha = stand end
@@ -692,24 +806,81 @@ local function quiescence(state, alpha, beta, depth)
     return alpha
 end
 
+local function search_position_key(state)
+    local h1, h2 = 2166136261, 2246822519
+    local idx = 0
+    for y = 1, 8 do
+        for x = 1, 8 do
+            idx = idx + 1
+            local p = state.board[y][x]
+            local code = p == "" and 0 or string.byte(p)
+            h1 = (h1 * 33 + code + idx) % 4294967296
+            h2 = (h2 * 65599 + code * 17 + idx) % 4294967296
+        end
+    end
+    local c = state.castling
+    local rights = (c.wk and "K" or "") .. (c.wq and "Q" or "") .. (c.bk and "k" or "") .. (c.bq and "q" or "-")
+    local ep = state.ep_square and (tostring(state.ep_square[1]) .. tostring(state.ep_square[2])) or "-"
+    return tostring(math.floor(h1)) .. ":" .. tostring(math.floor(h2)) .. ":" ..
+        (state.white_to_move and "w" or "b") .. ":" .. rights .. ":" .. ep
+end
+
+local function moves_match(a, b)
+    return a and b and a.fx == b.fx and a.fy == b.fy and a.tx == b.tx and a.ty == b.ty
+end
+
 local function negamax(state, depth, alpha, beta, ply)
     if check_search_timeout() then return 0 end
     if depth <= 0 then return quiescence(state, alpha, beta, 0) end
+
+    local checked = in_check(state, state.white_to_move)
+    if checked and ply < 6 then depth = depth + 1 end
+
+    local alpha_original, beta_original = alpha, beta
+    local key = search_position_key(state)
+    local cached = search_tt[key]
+    if cached and cached.depth >= depth then
+        if cached.bound == "exact" then return cached.score end
+        if cached.bound == "lower" and cached.score >= beta then return cached.score end
+        if cached.bound == "upper" and cached.score <= alpha then return cached.score end
+    end
+
     local moves = gen_legal_moves(state)
     if #moves == 0 then
-        if in_check(state, state.white_to_move) then return -(MATE - ply) end
+        if checked then return -(MATE - ply) end
         return 0
     end
-    if in_check(state, state.white_to_move) and ply < 6 then depth = depth + 1 end
+
     moves = order_moves(state, moves)
-    local best = -INF
+    if cached and cached.move then
+        for i, m in ipairs(moves) do
+            if moves_match(m, cached.move) then
+                table.remove(moves, i)
+                table.insert(moves, 1, m)
+                break
+            end
+        end
+    end
+
+    local best, best_move = -INF, nil
     for _, m in ipairs(moves) do
         local ns = apply_move(state, m)
         local sc = -negamax(ns, depth - 1, -beta, -alpha, ply + 1)
         if search_timeout or search_abort then return 0 end
-        if sc > best then best = sc end
+        if sc > best then best = sc; best_move = m end
         if sc > alpha then alpha = sc end
         if alpha >= beta then break end
+    end
+
+    if not search_timeout and not search_abort and math.abs(best) < MATE - 1000 then
+        local bound = "exact"
+        if best <= alpha_original then bound = "upper"
+        elseif best >= beta_original then bound = "lower" end
+        local can_store = search_tt[key] ~= nil or search_tt_count < 50000
+        if can_store then
+            if not search_tt[key] then search_tt_count = search_tt_count + 1 end
+            search_tt[key] = { depth = depth, score = best, bound = bound, move = best_move }
+        end
     end
     return best
 end
@@ -718,12 +889,14 @@ local function run_engine_search(state, max_depth, time_ms, multipv, on_progress
     search_abort = false
     search_timeout = false
     search_nodes = 0
+    search_tt = {}
+    search_tt_count = 0
     search_start = now_s()
     search_last_yield = now_s()
     search_budget_s = time_ms / 1000
 
     local root_moves = gen_legal_moves(state)
-    if #root_moves == 0 then return nil, {}, 0, 0, 0 end
+    if #root_moves == 0 then return nil, {}, 0, 0, 0, 0 end
     root_moves = order_moves(state, root_moves)
 
     local best_move = nil
@@ -760,7 +933,7 @@ local function run_engine_search(state, max_depth, time_ms, multipv, on_progress
         if search_timeout or search_abort then break end
     end
 
-    return best_move, best_results, best_score, best_depth, search_nodes
+    return best_move, best_results, best_score, best_depth, search_nodes, (now_s() - search_start)
 end
 
 -- =========================================================
@@ -790,9 +963,17 @@ local function state_to_fen(state)
     if state.castling.bk then castling = castling .. "k" end
     if state.castling.bq then castling = castling .. "q" end
     if castling == "" then castling = "-" end
+    -- Emit an en-passant target only when at least one legal EP capture exists.
+    -- This keeps the FEN compatible with Lichess/X-FEN-style position keys and
+    -- avoids cloud-cache misses caused by non-capturable double-push targets.
     local ep = "-"
     if state.ep_square then
-        ep = xy_to_sq(state.ep_square[1], state.ep_square[2]) or "-"
+        for _, move in ipairs(gen_legal_moves(state)) do
+            if move.ep then
+                ep = xy_to_sq(state.ep_square[1], state.ep_square[2]) or "-"
+                break
+            end
+        end
     end
     return placement .. " " .. side .. " " .. castling .. " " .. ep .. " 0 1"
 end
@@ -820,13 +1001,15 @@ end
 -- =========================================================
 local cloud_cache = {}
 
-local function http_get(url)
+local function http_get(url, timeout_ms)
+    local timeout_s = math.max(0.3, (tonumber(timeout_ms) or CONFIG.cloud_timeout_ms) / 1000)
+    local options = { Url = url, Method = "GET", Timeout = timeout_s }
     if type(request) == "function" then
-        local ok, res = pcall(request, {Url = url, Method = "GET"})
+        local ok, res = pcall(request, options)
         if ok and type(res) == "table" then return res.StatusCode or 0, res.Body or "" end
         return 0, ""
     elseif type(http_request) == "function" then
-        local ok, res = pcall(http_request, {Url = url, Method = "GET"})
+        local ok, res = pcall(http_request, options)
         if ok and type(res) == "table" then return res.StatusCode or 0, res.Body or "" end
         return 0, ""
     end
@@ -835,21 +1018,27 @@ end
 
 local function convert_cloud_pvs(cloud_pvs)
     local results = {}
-    for i, pv in ipairs(cloud_pvs) do
-        if type(pv.moves) == "string" then
+    for _, pv in ipairs(cloud_pvs) do
+        if type(pv) == "table" and type(pv.moves) == "string" then
             local first_move = pv.moves:match("^(%S+)")
-            if first_move and #first_move >= 4 then
-                local from_sq = first_move:sub(1, 2)
-                local to_sq = first_move:sub(3, 4)
+            local from_sq, to_sq, promotion = first_move and first_move:match("^([a-h][1-8])([a-h][1-8])([qrbn]?)$")
+            if from_sq and to_sq then
                 local fx, fy = sq_to_xy(from_sq)
                 local tx, ty = sq_to_xy(to_sq)
                 if fx and fy and tx and ty then
                     local score = 0
-                    if pv.mate then
+                    if type(pv.mate) == "number" then
                         if pv.mate > 0 then score = MATE - pv.mate * 100
                         else score = -(MATE + pv.mate * 100) end
-                    elseif pv.cp then score = pv.cp end
-                    results[i] = { move = { fx=fx, fy=fy, tx=tx, ty=ty }, score = score, promotion = (#first_move > 4 and first_move:sub(5, 5)) or nil }
+                    elseif type(pv.cp) == "number" then
+                        -- Lichess Cloud Evaluation centipawns are White-perspective scores.
+                        score = pv.cp
+                    end
+                    results[#results + 1] = {
+                        move = { fx = fx, fy = fy, tx = tx, ty = ty },
+                        score = score,
+                        promotion = promotion ~= "" and promotion or nil,
+                    }
                 end
             end
         end
@@ -857,45 +1046,62 @@ local function convert_cloud_pvs(cloud_pvs)
     return results
 end
 
-local function request_cloud_eval(fen, multipv)
+local function request_cloud_eval(fen, multipv, expected_sig, timeout_ms)
     if now_s() < STATE.cloud_rate_backoff_until then
         STATE.cloud_fail_count = STATE.cloud_fail_count + 1
         return
     end
+
     local cached = cloud_cache[fen]
     if cached and (now_s() - cached.ts) < 60 then
         STATE.cloud_hit_count = STATE.cloud_hit_count + 1
-        STATE.cloud_result = cached
-        STATE.cloud_result_sig = STATE.cloud_pending_sig
+        if STATE.board_sig == expected_sig then
+            STATE.cloud_result = cached
+            STATE.cloud_result_sig = expected_sig
+        end
         return
     end
-    local url = "https://lichess.org/api/cloud-eval?fen=" .. HttpService:UrlEncode(fen) .. "&multiPv=" .. tostring(multipv)
+
+    if STATE.cloud_last_request_at > 0 and (now_s() - STATE.cloud_last_request_at) < 1.0 then
+        STATE.cloud_fail_count = STATE.cloud_fail_count + 1
+        return
+    end
+    STATE.cloud_last_request_at = now_s()
+
+    local url = "https://lichess.org/api/cloud-eval?fen=" .. HttpService:UrlEncode(fen) ..
+        "&multiPv=" .. tostring(math.clamp(tonumber(multipv) or 1, 1, 5)) .. "&variant=standard"
     STATE.cloud_req_count = STATE.cloud_req_count + 1
     local t0 = now_s()
-    local code, body = http_get(url)
+    local code, body = http_get(url, timeout_ms)
     STATE.cloud_last_latency_ms = (now_s() - t0) * 1000
 
     if code == 200 and body and body ~= "" then
         local ok, data = pcall(function() return HttpService:JSONDecode(body) end)
-        if ok and type(data) == "table" and data.pvs and data.pvs[1] then
+        if ok and type(data) == "table" and type(data.pvs) == "table" then
             local results = convert_cloud_pvs(data.pvs)
             if results[1] then
                 local entry = {
-                    eval = results[1].score, results = results,
-                    depth = data.depth or 0, knodes = data.knodes or 0,
-                    ts = now_s(), source = "cloud",
+                    eval = results[1].score,
+                    results = results,
+                    depth = tonumber(data.depth) or 0,
+                    knodes = tonumber(data.knodes) or 0,
+                    ts = now_s(),
+                    source = "cloud",
                 }
                 cloud_cache[fen] = entry
-                STATE.cloud_result = entry
-                STATE.cloud_result_sig = STATE.cloud_pending_sig
+                if STATE.board_sig == expected_sig then
+                    STATE.cloud_result = entry
+                    STATE.cloud_result_sig = expected_sig
+                end
                 return
             end
         end
         STATE.cloud_fail_count = STATE.cloud_fail_count + 1
     elseif code == 429 then
-        STATE.cloud_rate_backoff_until = now_s() + 30
+        STATE.cloud_rate_backoff_until = now_s() + 60
         STATE.cloud_fail_count = STATE.cloud_fail_count + 1
     else
+        -- 404 normally means this position is not present in the Lichess cloud cache.
         STATE.cloud_fail_count = STATE.cloud_fail_count + 1
     end
 end
@@ -909,19 +1115,12 @@ local function ensure_arrow_overlay()
     if arrow_overlay and arrow_overlay.Parent then return arrow_overlay end
     local pg = lp:FindFirstChild("PlayerGui")
     if not pg then return nil end
-    -- samakan IgnoreGuiInset dengan ancestor ScreenGui board
-    local board = get_board()
-    local ignore_inset = false
-    if board then
-        local cur = board
-        while cur and cur ~= pg and cur ~= game do
-            if cur:IsA("ScreenGui") then ignore_inset = cur.IgnoreGuiInset; break end
-            cur = cur.Parent
-        end
-    end
+    local stale = pg:FindFirstChild("VonArrowOverlay")
+    if stale then pcall(function() stale:Destroy() end) end
     local gui = Instance.new("ScreenGui")
     gui.Name = "VonArrowOverlay"
-    gui.IgnoreGuiInset = ignore_inset
+    -- AbsolutePosition uses CoreUISafeInsets coordinates; keep this overlay in the same space.
+    gui.IgnoreGuiInset = false
     gui.ResetOnSpawn = false
     gui.DisplayOrder = 2147483647
     gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
@@ -1098,7 +1297,7 @@ local function update_turn_flags()
         end
         return false
     end
-    local turn_text = get_turn_text_state()
+    local turn_text = STATE.turn_text_state
     if turn_text == true then return true
     elseif turn_text == false then return false end
     if STATE.sig_after_our_move ~= "" and STATE.board_sig ~= STATE.sig_after_our_move then return true end
@@ -1143,24 +1342,69 @@ end
 -- =========================================================
 -- COMPUTE (pcall-safe, cloud + local)
 -- =========================================================
-local function apply_cloud_result(cloud_entry, sig)
-    if not cloud_entry or not cloud_entry.results or not cloud_entry.results[1] then return false end
-    if sig ~= STATE.board_sig then return false end
+local function filter_legal_results(state, results)
+    local legal_moves = gen_legal_moves(state)
+    local filtered = {}
+    for _, result in ipairs(results or {}) do
+        if result and result.move then
+            for _, legal in ipairs(legal_moves) do
+                if moves_match(result.move, legal) then
+                    filtered[#filtered + 1] = result
+                    break
+                end
+            end
+        end
+    end
+    return filtered
+end
+
+local function local_results_to_white_pov(state, results)
+    local sign = state.white_to_move and 1 or -1
+    local converted = {}
+    for i, item in ipairs(results or {}) do
+        converted[i] = {
+            idx = item.idx,
+            move = item.move,
+            score = (item.score or 0) * sign,
+        }
+    end
+    return converted
+end
+
+local function player_score_from_white_pov(score)
+    return STATE.my_side == "w" and score or -score
+end
+
+local function apply_cloud_result(cloud_entry, sig, state)
+    if not cloud_entry or not cloud_entry.results or sig ~= STATE.board_sig then return false end
+    local legal_results = filter_legal_results(state, cloud_entry.results)
+    if not legal_results[1] then return false end
+
     STATE.last_cloud_applied_sig = sig
-    STATE.last_best = cloud_entry.results[1]
-    STATE.last_eval = cloud_entry.eval
-    STATE.last_depth = cloud_entry.depth
-    STATE.last_nodes = cloud_entry.knodes * 1000
+    STATE.last_best = legal_results[1]
+    STATE.last_eval = legal_results[1].score
+    STATE.last_depth = cloud_entry.depth or 0
+    STATE.last_nodes = (cloud_entry.knodes or 0) * 1000
+    STATE.last_nps = 0
     STATE.last_source = "cloud"
-    STATE.last_win_prob = 50 + 50 * math.tanh(cloud_entry.eval / 400)
-    STATE.last_multipv = cloud_entry.results
-    if CONFIG.show_hint then pcall(show_arrows, cloud_entry.results, false) end
+    STATE.last_win_prob = 50 + 50 * math.tanh(player_score_from_white_pov(STATE.last_eval) / 400)
+    STATE.last_multipv = legal_results
+    if CONFIG.show_hint then pcall(show_arrows, legal_results, false) end
     return true
+end
+
+local function is_move_legal(state, move)
+    if not move then return false end
+    for _, legal in ipairs(gen_legal_moves(state)) do
+        if moves_match(move, legal) then return true end
+    end
+    return false
 end
 
 local function compute_and_act_inner(auto_send)
     scan_board_pieces()
     STATE.my_side = detect_side()
+    STATE.turn_text_state = get_turn_text_state()
     find_match_id()
     STATE.phase = detect_phase()
 
@@ -1170,9 +1414,17 @@ local function compute_and_act_inner(auto_send)
     local search_sig = STATE.board_sig
     local t0 = now_s()
 
+    -- Never let a previous position's best move remain eligible for Auto Play.
+    STATE.last_best = nil
+    STATE.last_multipv = {}
+    STATE.last_eval = 0
+    STATE.last_nodes = 0
+    STATE.last_nps = 0
+    STATE.last_source = "none"
     STATE.last_cloud_applied_sig = ""
     STATE.cloud_result = nil
     STATE.cloud_result_sig = nil
+    STATE.cloud_done_sig = nil
 
     local fen = state_to_fen(state)
     local fen_valid = validate_fen(fen) and check_kings(state)
@@ -1180,62 +1432,90 @@ local function compute_and_act_inner(auto_send)
     if CONFIG.cloud_enabled and fen_valid then
         cloud_started = true
         STATE.cloud_pending_sig = search_sig
-        task.spawn(function() pcall(request_cloud_eval, fen, CONFIG.cloud_multipv) end)
+        task.spawn(function()
+            if STATE.cloud_inflight then
+                STATE.cloud_fail_count = STATE.cloud_fail_count + 1
+            else
+                STATE.cloud_inflight = true
+                pcall(request_cloud_eval, fen, CONFIG.cloud_multipv, search_sig, CONFIG.cloud_timeout_ms)
+                STATE.cloud_inflight = false
+            end
+            if STATE.board_sig == search_sig then STATE.cloud_done_sig = search_sig end
+        end)
+
+        -- Cloud is checked first. Run local search only when cache miss / timeout occurs.
+        local cloud_deadline = now_s() + (CONFIG.cloud_timeout_ms / 1000)
+        while now_s() < cloud_deadline do
+            if STATE.board_sig ~= search_sig then set_status("Board changed"); return end
+            if STATE.cloud_result and STATE.cloud_result_sig == search_sig then break end
+            if STATE.cloud_done_sig == search_sig then break end
+            task.wait(0.04)
+        end
     end
 
-    local local_mv, local_results, local_score, local_depth, local_nodes = nil, {}, 0, 0, 0
-    if CONFIG.local_fallback then
-        local use_depth = CONFIG.depth
-        local use_time = CONFIG.time_ms
-        -- smart fallback: midgame & cloud started -> lebih dalam sedikit
-        if cloud_started and STATE.pieces_found >= 16 and STATE.pieces_found <= 24 then
+    local used_cloud = false
+    if STATE.cloud_result and STATE.cloud_result_sig == search_sig then
+        used_cloud = apply_cloud_result(STATE.cloud_result, search_sig, state)
+    end
+
+    local local_results, local_score, local_depth, local_nodes, local_elapsed = {}, 0, 0, 0, 0
+    if not used_cloud and CONFIG.local_fallback then
+        local use_depth = math.max(1, tonumber(CONFIG.depth) or 4)
+        local use_time = math.max(100, tonumber(CONFIG.time_ms) or 700)
+        if STATE.pieces_found >= 16 and STATE.pieces_found <= 24 then
             use_depth = math.max(use_depth, 5)
-            use_time = math.max(use_time, 800)
+            use_time = math.max(use_time, 900)
         end
+
+        search_stop_on_cloud_sig = cloud_started and search_sig or nil
         local function on_local_progress(res, sc, d)
-            if STATE.last_cloud_applied_sig == search_sig then return end
-            if STATE.board_sig ~= search_sig then return end
+            if STATE.last_cloud_applied_sig == search_sig or STATE.board_sig ~= search_sig then return end
             if not res[1] then return end
-            STATE.last_best = res[1]
-            STATE.last_eval = sc
+            local display_results = local_results_to_white_pov(state, res)
+            local white_score = state.white_to_move and sc or -sc
+            STATE.last_best = display_results[1]
+            STATE.last_eval = white_score
             STATE.last_depth = d
             STATE.last_source = "local"
-            STATE.last_win_prob = 50 + 50 * math.tanh(sc / 400)
-            STATE.last_multipv = res
-            if CONFIG.show_hint then pcall(show_arrows, res, false) end
+            STATE.last_win_prob = 50 + 50 * math.tanh(player_score_from_white_pov(white_score) / 400)
+            STATE.last_multipv = display_results
+            if CONFIG.show_hint then pcall(show_arrows, display_results, false) end
         end
-        local_mv, local_results, local_score, local_depth, local_nodes = run_engine_search(state, use_depth, use_time, CONFIG.multipv, on_local_progress)
+
+        local _, results, score, depth, nodes, search_elapsed = run_engine_search(
+            state, use_depth, use_time, math.clamp(tonumber(CONFIG.multipv) or 1, 1, 5), on_local_progress
+        )
+        search_stop_on_cloud_sig = nil
+        local_results, local_score, local_depth, local_nodes, local_elapsed = results or {}, score or 0, depth or 0, nodes or 0, search_elapsed or 0
     end
 
-    if cloud_started then
-        local wait_until = now_s() + (CONFIG.cloud_timeout_ms / 1000)
-        while now_s() < wait_until do
-            if STATE.cloud_result and STATE.cloud_result_sig == search_sig then break end
-            task.wait(0.05)
+    if STATE.board_sig ~= search_sig then set_status("Board changed"); return end
+
+    -- A cloud response may have arrived while local fallback was running.
+    if not used_cloud and STATE.cloud_result and STATE.cloud_result_sig == search_sig then
+        used_cloud = apply_cloud_result(STATE.cloud_result, search_sig, state)
+    end
+
+    if not used_cloud and local_results[1] then
+        local_results = filter_legal_results(state, local_results)
+        local_results = local_results_to_white_pov(state, local_results)
+        if local_results[1] then
+            STATE.last_best = local_results[1]
+            STATE.last_eval = local_results[1].score
+            STATE.last_depth = local_depth
+            STATE.last_nodes = local_nodes
+            STATE.last_source = "local"
+            STATE.last_win_prob = 50 + 50 * math.tanh(player_score_from_white_pov(STATE.last_eval) / 400)
+            STATE.last_multipv = local_results
+            STATE.last_nps = local_nodes > 0 and math.floor(local_nodes / math.max(0.05, local_elapsed)) or 0
+            if CONFIG.show_hint then pcall(show_arrows, local_results, true) end
         end
     end
 
     local elapsed = now_s() - t0
-    if STATE.board_sig ~= search_sig then set_status("Board changed"); return end
+    STATE.last_engine_time = elapsed
 
-    local used_cloud = false
-    if STATE.cloud_result and STATE.cloud_result_sig == search_sig then
-        used_cloud = apply_cloud_result(STATE.cloud_result, search_sig)
-    end
-
-    if not used_cloud and local_results[1] then
-        STATE.last_best = local_results[1]
-        STATE.last_eval = local_score
-        STATE.last_depth = local_depth
-        STATE.last_nodes = local_nodes
-        STATE.last_source = "local"
-        STATE.last_win_prob = 50 + 50 * math.tanh(local_score / 400)
-        STATE.last_multipv = local_results
-        STATE.last_nps = local_nodes > 0 and math.floor(local_nodes / math.max(0.05, elapsed)) or 0
-        if CONFIG.show_hint then pcall(show_arrows, local_results, true) end
-    end
-
-    if STATE.last_best and STATE.last_best.move then
+    if STATE.last_best and STATE.last_best.move and is_move_legal(state, STATE.last_best.move) then
         local from_sq = xy_to_sq(STATE.last_best.move.fx, STATE.last_best.move.fy)
         local to_sq = xy_to_sq(STATE.last_best.move.tx, STATE.last_best.move.ty)
         if from_sq and to_sq then
@@ -1249,8 +1529,14 @@ local function compute_and_act_inner(auto_send)
                 STATE.cooldown_until = now_s() + CONFIG.delay_between_moves
             end
         end
+    else
+        STATE.last_best = nil
+        if CONFIG.cloud_enabled and not CONFIG.local_fallback then
+            set_status("No cloud line for this position; local fallback disabled")
+        elseif not used_cloud then
+            set_status("No legal engine result for current position")
+        end
     end
-    STATE.last_engine_time = elapsed
 end
 
 local function compute_and_act(auto_send)
@@ -1298,30 +1584,11 @@ end
 
 local function bind_tap(btn, cb)
     local last_fire = 0
-    local function fire()
+    btn.Activated:Connect(function()
         if now_s() - last_fire < 0.2 then return end
         last_fire = now_s()
         local ok, err = pcall(cb)
         if not ok then set_status("err: " .. tostring(err):sub(1, 50)) end
-    end
-    btn.Activated:Connect(fire)
-    local down_pos, down_time, moved = nil, 0, false
-    btn.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
-            down_pos = input.Position; down_time = now_s(); moved = false
-        end
-    end)
-    UIS.InputChanged:Connect(function(input)
-        if down_pos and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement) then
-            local d = input.Position - down_pos
-            if math.abs(d.X) > 18 or math.abs(d.Y) > 18 then moved = true end
-        end
-    end)
-    UIS.InputEnded:Connect(function(input)
-        if down_pos and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1) then
-            if not moved and (now_s() - down_time) < 1.5 then fire() end
-            down_pos = nil
-        end
     end)
 end
 
@@ -1540,7 +1807,7 @@ local function build_ui()
     title.Size = UDim2.new(1, -60, 1, 0)
     title.Position = UDim2.new(0, 12, 0, 0)
     title.BackgroundTransparency = 1
-    title.Text = "♞ VON CHESS v15"
+    title.Text = "♞ VON CHESS v16"
     title.TextColor3 = Color3.fromRGB(240, 245, 250)
     title.TextSize = 14
     title.Font = Enum.Font.GothamBold
@@ -1722,7 +1989,7 @@ end
 
 task.spawn(function()
     local ok, err = pcall(build_ui)
-    if not ok then print("[VON15] UI err:", err) end
+    if not ok then print("[VON16] UI err:", err) end
 end)
 
 -- =========================================================
@@ -1731,10 +1998,12 @@ end)
 local scan_acc = 0
 local fps_frames = 0
 local fps_acc = 0
+local ui_acc = 0
 
 local conn = RunService.Heartbeat:Connect(function(dt)
     fps_frames = fps_frames + 1
     fps_acc = fps_acc + dt
+    ui_acc = ui_acc + dt
     if fps_acc >= 1 then
         STATE.fps = math.floor(fps_frames / fps_acc)
         fps_frames = 0; fps_acc = 0
@@ -1745,13 +2014,15 @@ local conn = RunService.Heartbeat:Connect(function(dt)
         scan_acc = 0
         pcall(scan_board_pieces)
         STATE.my_side = detect_side()
+        STATE.turn_text_state = get_turn_text_state()
         find_match_id()
         STATE.phase = detect_phase()
     end
 
     if STATE.cloud_result and STATE.cloud_result_sig and STATE.cloud_result_sig == STATE.board_sig
        and STATE.last_cloud_applied_sig ~= STATE.board_sig then
-        pcall(apply_cloud_result, STATE.cloud_result, STATE.board_sig)
+        local live_state = make_state_from_board()
+        pcall(apply_cloud_result, STATE.cloud_result, STATE.board_sig, live_state)
     end
 
     if STATE.hint_sig ~= "" and STATE.board_sig ~= STATE.hint_sig then
@@ -1760,87 +2031,92 @@ local conn = RunService.Heartbeat:Connect(function(dt)
         last_arrow_sig = ""
     end
 
-    local ui = STATE.ui
-    if ui.ovr_status then
-        local turn = update_turn_flags()
-        pcall(function()
-            ui.ovr_status.Text = string.format("match: %s · ply: %s · pieces: %d\n%s",
-                tostring(STATE.match_id or "?"), tostring(STATE.ply or "?"),
-                STATE.pieces_found, STATE.status_text)
-            local src_label = STATE.last_source == "cloud" and "☁ Stockfish (cloud)"
-                or STATE.last_source == "local" and "♞ Local Lua" or "—"
-            ui.ovr_source.Text = "ENGINE: " .. src_label
-            ui.ovr_eval.Text = string.format("EVAL %+.2f · WIN %.0f%%", STATE.last_eval / 100, STATE.last_win_prob)
-            if STATE.last_best and STATE.last_best.move then
-                local f = xy_to_sq(STATE.last_best.move.fx, STATE.last_best.move.fy)
-                local t = xy_to_sq(STATE.last_best.move.tx, STATE.last_best.move.ty)
-                ui.ovr_best.Text = string.format("Best: %s→%s (%+.2f)", tostring(f), tostring(t), STATE.last_best.score / 100)
-            end
-            ui.ovr_match.Text = string.format("Match: %s · Side: %s",
-                tostring(STATE.match_id or "?"), STATE.my_side == "w" and "WHITE" or "BLACK")
-            local cast_str = ""
-            if STATE.castling.wk then cast_str = cast_str .. "K" end
-            if STATE.castling.wq then cast_str = cast_str .. "Q" end
-            if STATE.castling.bk then cast_str = cast_str .. "k" end
-            if STATE.castling.bq then cast_str = cast_str .. "q" end
-            if cast_str == "" then cast_str = "-" end
-            local ep_str = STATE.ep_square and (xy_to_sq(STATE.ep_square[1], STATE.ep_square[2]) or "-") or "-"
-            ui.ovr_phase.Text = string.format("Phase: %s · Castling: %s · EP: %s",
-                STATE.phase, cast_str, ep_str)
-        end)
-    end
+    if ui_acc >= 0.15 then
+        ui_acc = 0
+        local ui = STATE.ui
+        if ui.ovr_status then
+            local turn = update_turn_flags()
+            pcall(function()
+                ui.ovr_status.Text = string.format("match: %s · ply: %s · pieces: %d\n%s",
+                    tostring(STATE.match_id or "?"), tostring(STATE.ply or "?"),
+                    STATE.pieces_found, STATE.status_text)
+                local src_label = STATE.last_source == "cloud" and "☁ Stockfish (cloud)"
+                    or STATE.last_source == "local" and "♞ Local Lua" or "—"
+                ui.ovr_source.Text = "ENGINE: " .. src_label
+                ui.ovr_eval.Text = string.format("EVAL %+.2f · WIN %.0f%%", STATE.last_eval / 100, STATE.last_win_prob)
+                if STATE.last_best and STATE.last_best.move then
+                    local f = xy_to_sq(STATE.last_best.move.fx, STATE.last_best.move.fy)
+                    local t = xy_to_sq(STATE.last_best.move.tx, STATE.last_best.move.ty)
+                    ui.ovr_best.Text = string.format("Best: %s→%s (%+.2f)", tostring(f), tostring(t), STATE.last_best.score / 100)
+                else
+                    ui.ovr_best.Text = "Best: —"
+                end
+                ui.ovr_match.Text = string.format("Match: %s · Side: %s",
+                    tostring(STATE.match_id or "?"), STATE.my_side == "w" and "WHITE" or "BLACK")
+                local cast_str = ""
+                if STATE.castling.wk then cast_str = cast_str .. "K" end
+                if STATE.castling.wq then cast_str = cast_str .. "Q" end
+                if STATE.castling.bk then cast_str = cast_str .. "k" end
+                if STATE.castling.bq then cast_str = cast_str .. "q" end
+                if cast_str == "" then cast_str = "-" end
+                local ep_str = STATE.ep_square and (xy_to_sq(STATE.ep_square[1], STATE.ep_square[2]) or "-") or "-"
+                ui.ovr_phase.Text = string.format("Phase: %s · Castling: %s · EP: %s",
+                    STATE.phase, cast_str, ep_str)
+            end)
+        end
 
-    if ui.eng_status then
-        pcall(function()
-            ui.eng_status.Text = STATE.engine_thinking and "Engine: thinking..." or ("Engine: " .. (CONFIG.engine_enabled and "idle" or "OFF"))
-            local cloud_ok = STATE.last_source == "cloud"
-            local cloud_icon = cloud_ok and "☁ ACTIVE" or (CONFIG.cloud_enabled and "☁ standby" or "☁ OFF")
-            ui.eng_cloud.Text = table.concat({
-                cloud_icon,
-                string.format("eval: %+.2f  depth: %d  knodes: %d", STATE.last_eval / 100, STATE.last_depth, math.floor(STATE.last_nodes / 1000)),
-                string.format("lat: %.0fms", STATE.cloud_last_latency_ms),
-            }, "\n")
-            local local_ok = STATE.last_source == "local"
-            ui.eng_local.Text = table.concat({
-                local_ok and "♞ ACTIVE" or "♞ standby",
-                string.format("eval: %+.2f  depth: %d", STATE.last_eval / 100, STATE.last_depth),
-                string.format("nodes: %d  nps: %d  time: %dms", STATE.last_nodes, STATE.last_nps, math.floor(STATE.last_engine_time * 1000)),
-            }, "\n")
-        end)
-    end
+        if ui.eng_status then
+            pcall(function()
+                ui.eng_status.Text = STATE.engine_thinking and "Engine: thinking..." or ("Engine: " .. (CONFIG.engine_enabled and "idle" or "OFF"))
+                local cloud_ok = STATE.last_source == "cloud"
+                local cloud_icon = cloud_ok and "☁ ACTIVE" or (CONFIG.cloud_enabled and "☁ standby" or "☁ OFF")
+                ui.eng_cloud.Text = table.concat({
+                    cloud_icon,
+                    string.format("eval: %+.2f  depth: %d  knodes: %d", STATE.last_eval / 100, STATE.last_depth, math.floor(STATE.last_nodes / 1000)),
+                    string.format("lat: %.0fms", STATE.cloud_last_latency_ms),
+                }, "\n")
+                local local_ok = STATE.last_source == "local"
+                ui.eng_local.Text = table.concat({
+                    local_ok and "♞ ACTIVE" or "♞ standby",
+                    string.format("eval: %+.2f  depth: %d", STATE.last_eval / 100, STATE.last_depth),
+                    string.format("nodes: %d  nps: %d  time: %dms", STATE.last_nodes, STATE.last_nps, math.floor(STATE.last_engine_time * 1000)),
+                }, "\n")
+            end)
+        end
 
-    if ui.arr_hist then
-        pcall(function()
-            local lines = {}
-            for i = 1, math.min(#STATE.hint_history, 8) do
-                local h = STATE.hint_history[i]
-                lines[#lines + 1] = string.format("%s→%s  %+.2f  ply%d", h.from, h.to, h.eval / 100, h.ply or 0)
-            end
-            if #lines == 0 then lines[1] = "—" end
-            ui.arr_hist.Text = "History:\n" .. table.concat(lines, "\n")
-        end)
-    end
+        if ui.arr_hist then
+            pcall(function()
+                local lines = {}
+                for i = 1, math.min(#STATE.hint_history, 8) do
+                    local h = STATE.hint_history[i]
+                    lines[#lines + 1] = string.format("%s→%s  %+.2f  ply%d", h.from, h.to, h.eval / 100, h.ply or 0)
+                end
+                if #lines == 0 then lines[1] = "—" end
+                ui.arr_hist.Text = "History:\n" .. table.concat(lines, "\n")
+            end)
+        end
 
-    if ui.his_eval then
-        pcall(function()
-            local lines = {}
-            for i = math.max(1, #STATE.eval_history - 15), #STATE.eval_history do
-                lines[#lines + 1] = string.format("%+.2f", STATE.eval_history[i] / 100)
-            end
-            if #lines == 0 then lines[1] = "—" end
-            ui.his_eval.Text = "Eval history: " .. table.concat(lines, " ")
-        end)
-    end
+        if ui.his_eval then
+            pcall(function()
+                local lines = {}
+                for i = math.max(1, #STATE.eval_history - 15), #STATE.eval_history do
+                    lines[#lines + 1] = string.format("%+.2f", STATE.eval_history[i] / 100)
+                end
+                if #lines == 0 then lines[1] = "—" end
+                ui.his_eval.Text = "Eval history: " .. table.concat(lines, " ")
+            end)
+        end
 
-    if ui.sys_perf then
-        pcall(function()
-            ui.sys_perf.Text = string.format("FPS: %d\nScan: %.1fms\nEngine time: %.0fms\nNPS: %d\nPieces: %d\nDepth: %d\nSource: %s",
-                STATE.fps, STATE.scan_time_ms, STATE.last_engine_time * 1000, STATE.last_nps,
-                STATE.pieces_found, STATE.last_depth, STATE.last_source)
-            ui.sys_cloud.Text = string.format("Cloud reqs: %d\nHits: %d\nFails: %d\nLast lat: %.0fms",
-                STATE.cloud_req_count, STATE.cloud_hit_count, STATE.cloud_fail_count, STATE.cloud_last_latency_ms)
-            ui.sys_status.Text = "Status: " .. STATE.status_text
-        end)
+        if ui.sys_perf then
+            pcall(function()
+                ui.sys_perf.Text = string.format("FPS: %d\nScan: %.1fms\nEngine time: %.0fms\nNPS: %d\nPieces: %d\nDepth: %d\nSource: %s",
+                    STATE.fps, STATE.scan_time_ms, STATE.last_engine_time * 1000, STATE.last_nps,
+                    STATE.pieces_found, STATE.last_depth, STATE.last_source)
+                ui.sys_cloud.Text = string.format("Cloud reqs: %d\nHits: %d\nFails: %d\nLast lat: %.0fms",
+                    STATE.cloud_req_count, STATE.cloud_hit_count, STATE.cloud_fail_count, STATE.cloud_last_latency_ms)
+                ui.sys_status.Text = "Status: " .. STATE.status_text
+            end)
+        end
     end
 
     if not CONFIG.engine_enabled then return end
