@@ -1,4 +1,4 @@
--- von_chess_v14.lua
+-- von_chess_v15.lua
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -7,22 +7,21 @@ local UIS = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
 local lp = Players.LocalPlayer
 
-local SAVE_FILE = "von_chess_v14.json"
+local SAVE_FILE = "von_chess_v15.json"
 
 local CONFIG = {
     engine_enabled = true,
     cloud_enabled = true,
     local_fallback = true,
-    depth = 4,               -- local Lua max depth
-    time_ms = 500,           -- local Lua time budget
+    depth = 4,
+    time_ms = 500,
     multipv = 3,
     quiescence_max = 2,
-    cloud_timeout_ms = 1500,
+    cloud_timeout_ms = 2500,
     cloud_multipv = 3,
     auto_play = false,
     delay_between_moves = 0.6,
     show_hint = true,
-    arrow_opacity = 0.85,
     arrow_thickness = 8,
     profile = "universal",
     active_tab = "OVR",
@@ -30,6 +29,39 @@ local CONFIG = {
     panel_visible = true,
 }
 
+local STATE = {
+    match_id = nil, ply = nil, next_our_ply = nil, my_side = "w",
+    board_map = {}, prev_board_map = {}, pieces_found = 0, board_sig = "",
+    hint_sig = "", sig_after_our_move = "",
+    last_sent_from = "", last_sent_to = "", last_sent_time = 0,
+    waiting_reflect = false,
+    engine_thinking = false,
+    last_eval = 0, last_win_prob = 50,
+    last_depth = 0, last_nodes = 0, last_nps = 0, last_engine_time = 0,
+    last_best = nil, last_multipv = {}, last_source = "none",
+    cloud_result = nil, cloud_result_sig = nil, cloud_pending_sig = nil,
+    last_cloud_applied_sig = "",
+    busy = false, cooldown_until = 0, status_text = "ready",
+    move_history = {}, eval_history = {}, phase = "opening", opening = nil,
+    fps = 0, scan_time_ms = 0,
+    ui = {}, hint_objects = {}, hint_history = {},
+    cloud_req_count = 0, cloud_hit_count = 0, cloud_fail_count = 0,
+    cloud_last_latency_ms = 0, cloud_rate_backoff_until = 0,
+    -- castling / ep tracking
+    castling = { wk = true, wq = true, bk = true, bq = true },
+    king_moved = { w = false, b = false },
+    rook_moved = { h1 = false, a1 = false, h8 = false, a8 = false },
+    ep_square = nil,
+    last_match_sig = "",
+}
+
+-- *** EXPOSE _G DI AWAL biar gak nil kalau script error di tengah ***
+_G.von_chess_state = STATE
+_G.von_chess_config = CONFIG
+
+-- =========================================================
+-- SAVE / LOAD
+-- =========================================================
 local function load_config()
     if not readfile or not isfile then return end
     local ok, exists = pcall(isfile, SAVE_FILE)
@@ -41,7 +73,7 @@ local function load_config()
     for k, v in pairs(decoded) do
         if CONFIG[k] ~= nil and type(v) == type(CONFIG[k]) then
             CONFIG[k] = v
-        elseif k == "panel_pos" and type(v) == "table" and type(v.x) == "number" then
+        elseif k == "panel_pos" and type(v) == "table" then
             CONFIG.panel_pos = v
         end
     end
@@ -50,54 +82,18 @@ end
 local function save_config()
     if not writefile then return end
     local ok, encoded = pcall(function() return HttpService:JSONEncode(CONFIG) end)
-    if not ok then return end
-    pcall(writefile, SAVE_FILE, encoded)
+    if ok then pcall(writefile, SAVE_FILE, encoded) end
 end
 
-load_config()
-
-local STATE = {
-    match_id = nil, ply = nil, next_our_ply = nil, my_side = "w",
-    board_map = {}, pieces_found = 0, board_sig = "",
-    hint_sig = "", sig_after_our_move = "",
-    last_sent_from = "", last_sent_to = "", last_sent_time = 0,
-    waiting_reflect = false,
-    engine_thinking = false,
-    last_eval = 0,             -- white POV
-    last_win_prob = 50,
-    last_depth = 0, last_nodes = 0, last_nps = 0, last_engine_time = 0,
-    last_best = nil, last_multipv = {},
-    last_source = "none",       -- "cloud" | "local" | "cloud-cached"
-    cloud_result = nil,
-    cloud_result_sig = nil,
-    cloud_pending_sig = nil,
-    last_cloud_applied_sig = "",
-    busy = false, cooldown_until = 0,
-    status_text = "ready",
-    move_history = {}, move_quality = {}, eval_history = {},
-    opening = nil, phase = "opening",
-    fps = 0, scan_time_ms = 0,
-    ui = {}, hint_objects = {}, arrow_layer = nil, hint_history = {},
-    -- cloud stats
-    cloud_req_count = 0, cloud_hit_count = 0, cloud_fail_count = 0,
-    cloud_last_latency_ms = 0, cloud_rate_backoff_until = 0,
-}
-
-local FILES = {"a","b","c","d","e","f","g","h"}
-local ALL_SQ = {}
-for _, f in ipairs(FILES) do
-    for r = 1, 8 do ALL_SQ[#ALL_SQ + 1] = f .. tostring(r) end
-end
-local COLOR_MAP = { w = true, b = false }
-local TYPE_MAP = { p = "P", n = "N", b = "B", r = "R", q = "Q", k = "K" }
+pcall(load_config)
 
 local function now_s() return tick() end
+local function set_status(txt) STATE.status_text = txt end
 local function safe_get(obj, prop, default)
     local ok, val = pcall(function() return obj[prop] end)
     if ok and val ~= nil then return val end
     return default
 end
-local function set_status(txt) STATE.status_text = txt end
 
 -- =========================================================
 -- HOOK FIRESERVER
@@ -123,8 +119,16 @@ if cb_remote and hookmetamethod then
 end
 
 -- =========================================================
--- BOARD
+-- BOARD ACCESS
 -- =========================================================
+local FILES = {"a","b","c","d","e","f","g","h"}
+local ALL_SQ = {}
+for _, f in ipairs(FILES) do
+    for r = 1, 8 do ALL_SQ[#ALL_SQ + 1] = f .. tostring(r) end
+end
+local COLOR_MAP = { w = true, b = false }
+local TYPE_MAP = { p = "P", n = "N", b = "B", r = "R", q = "Q", k = "K" }
+
 local function get_board()
     local pg = lp:FindFirstChild("PlayerGui")
     local fs = pg and pg:FindFirstChild("ForkStudy")
@@ -157,6 +161,59 @@ local function is_visible_chain(ch, board)
     return true
 end
 
+-- =========================================================
+-- CASTLING / EP TRACKING VIA BOARD DIFF
+-- =========================================================
+local function update_castling_and_ep(new_map)
+    local prev = STATE.prev_board_map
+
+    -- Reset castling kalau match baru
+    if STATE.match_id and STATE.match_id ~= STATE.last_match_sig then
+        STATE.castling = { wk=true, wq=true, bk=true, bq=true }
+        STATE.king_moved = { w=false, b=false }
+        STATE.rook_moved = { h1=false, a1=false, h8=false, a8=false }
+        STATE.last_match_sig = STATE.match_id
+    end
+
+    -- King / rook tidak di posisi awal = hak castling ilang permanen
+    if new_map["e1"] ~= "K" then STATE.king_moved.w = true end
+    if new_map["e8"] ~= "k" then STATE.king_moved.b = true end
+    if new_map["h1"] ~= "R" then STATE.rook_moved.h1 = true end
+    if new_map["a1"] ~= "R" then STATE.rook_moved.a1 = true end
+    if new_map["h8"] ~= "r" then STATE.rook_moved.h8 = true end
+    if new_map["a8"] ~= "r" then STATE.rook_moved.a8 = true end
+
+    STATE.castling.wk = (not STATE.king_moved.w) and (not STATE.rook_moved.h1)
+    STATE.castling.wq = (not STATE.king_moved.w) and (not STATE.rook_moved.a1)
+    STATE.castling.bk = (not STATE.king_moved.b) and (not STATE.rook_moved.h8)
+    STATE.castling.bq = (not STATE.king_moved.b) and (not STATE.rook_moved.a8)
+
+    -- Deteksi EP: jika sebelumnya ada pawn di rank 2/7 dan sekarang di rank 4/5 dengan file sama = double push
+    STATE.ep_square = nil
+    if prev and next(prev) then
+        for sq, piece in pairs(new_map) do
+            if piece == "P" or piece == "p" then
+                local file = sq:sub(1,1)
+                local rank = tonumber(sq:sub(2,2))
+                if piece == "P" and rank == 4 then
+                    local from_sq = file .. "2"
+                    if prev[from_sq] == "P" and prev[file .. "3"] == nil then
+                        STATE.ep_square = { string.byte(file) - 96, 3 }
+                    end
+                elseif piece == "p" and rank == 5 then
+                    local from_sq = file .. "7"
+                    if prev[from_sq] == "p" and prev[file .. "6"] == nil then
+                        STATE.ep_square = { string.byte(file) - 96, 6 }
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- =========================================================
+-- SCAN BOARD
+-- =========================================================
 local function scan_board_pieces()
     local t0 = now_s()
     local board = get_board()
@@ -195,11 +252,18 @@ local function scan_board_pieces()
         for x = 1, 8 do row = row .. (found[FILES[x] .. tostring(y)] or ".") end
         sig_parts[#sig_parts + 1] = row
     end
+    local sig = table.concat(sig_parts, "/")
+
+    if sig ~= STATE.board_sig then
+        STATE.prev_board_map = STATE.board_map
+        update_castling_and_ep(found)
+    end
+
     STATE.board_map = found
     local count = 0
     for _ in pairs(found) do count = count + 1 end
     STATE.pieces_found = count
-    STATE.board_sig = table.concat(sig_parts, "/")
+    STATE.board_sig = sig
     STATE.scan_time_ms = (now_s() - t0) * 1000
     return count > 0
 end
@@ -251,66 +315,23 @@ local function detect_phase()
 end
 
 -- =========================================================
--- OPENINGS (quick)
--- =========================================================
-local OPENINGS = {
-    ["e2e4"] = {name="King's Pawn", eco="B00"},
-    ["e2e4 e7e5"] = {name="Open Game", eco="C20"},
-    ["e2e4 e7e5 g1f3"] = {name="King's Knight", eco="C40"},
-    ["e2e4 e7e5 g1f3 b8c6"] = {name="King's Knight, Normal", eco="C44"},
-    ["e2e4 e7e5 g1f3 b8c6 f1b5"] = {name="Ruy Lopez", eco="C60"},
-    ["e2e4 e7e5 g1f3 b8c6 f1c4"] = {name="Italian Game", eco="C50"},
-    ["e2e4 c7c5"] = {name="Sicilian Defense", eco="B20"},
-    ["e2e4 e7e6"] = {name="French Defense", eco="C00"},
-    ["e2e4 c7c6"] = {name="Caro-Kann Defense", eco="B10"},
-    ["e2e4 d7d5"] = {name="Scandinavian Defense", eco="B01"},
-    ["d2d4"] = {name="Queen's Pawn", eco="A40"},
-    ["d2d4 d7d5"] = {name="Closed Game", eco="D00"},
-    ["d2d4 d7d5 c2c4"] = {name="Queen's Gambit", eco="D06"},
-    ["d2d4 g8f6"] = {name="Indian Defense", eco="A45"},
-    ["d2d4 g8f6 c2c4"] = {name="Indian Game", eco="A50"},
-    ["c2c4"] = {name="English Opening", eco="A10"},
-    ["g1f3"] = {name="Réti Opening", eco="A04"},
-}
-
-local function detect_opening()
-    local hist_str = table.concat(STATE.move_history, " ")
-    if hist_str == "" then return nil end
-    local best_len, best_entry = 0, nil
-    for moves, entry in pairs(OPENINGS) do
-        if #moves > best_len and hist_str:sub(1, #moves) == moves then
-            best_len = #moves; best_entry = entry
-        end
-    end
-    if best_entry then STATE.opening = best_entry; return best_entry end
-    return nil
-end
-
--- =========================================================
--- PROFILES (simplified, used by local engine)
+-- PROFILES
 -- =========================================================
 local PROFILES = {
     universal = { name="Universal GM", style="Balanced", personality="Adaptive",
-        bars={aggression=0.5,creativity=0.3,risk=0.4,positional=0.7,tactical=0.7,endgame=0.6},
-        bias={center=0,king_prox=0,endgame_bonus=0,creative=0} },
+        bias={creative=0} },
     positional = { name="Positional Master", style="Strategic", personality="Patient",
-        bars={aggression=0.3,creativity=0.4,risk=0.3,positional=0.95,tactical=0.6,endgame=0.7},
-        bias={center=28,king_prox=0,endgame_bonus=0,creative=0} },
+        bias={creative=0} },
     tactical = { name="Tactical Genius", style="Sharp", personality="Aggressive",
-        bars={aggression=0.7,creativity=0.4,risk=0.5,positional=0.6,tactical=0.95,endgame=0.6},
-        bias={center=5,king_prox=12,endgame_bonus=0,creative=0} },
+        bias={creative=0} },
     attacking = { name="Attacking GM", style="Aggressive", personality="Fierce",
-        bars={aggression=0.95,creativity=0.6,risk=0.7,positional=0.5,tactical=0.8,endgame=0.4},
-        bias={center=0,king_prox=22,endgame_bonus=0,creative=0} },
+        bias={creative=0} },
     defensive = { name="Defensive Master", style="Solid", personality="Cautious",
-        bars={aggression=0.2,creativity=0.3,risk=0.15,positional=0.85,tactical=0.7,endgame=0.75},
-        bias={center=5,king_prox=-6,endgame_bonus=0,creative=0} },
+        bias={creative=0} },
     endgame = { name="Endgame Virtuoso", style="Technical", personality="Methodical",
-        bars={aggression=0.5,creativity=0.4,risk=0.4,positional=0.8,tactical=0.7,endgame=0.95},
-        bias={center=5,king_prox=0,endgame_bonus=45,creative=0} },
+        bias={creative=0} },
     creative = { name="Creative Genius", style="Dynamic", personality="Unpredictable",
-        bars={aggression=0.6,creativity=0.95,risk=0.65,positional=0.7,tactical=0.7,endgame=0.5},
-        bias={center=5,king_prox=5,endgame_bonus=0,creative=14} },
+        bias={creative=14} },
 }
 local function current_profile() return PROFILES[CONFIG.profile] or PROFILES.universal end
 
@@ -344,14 +365,13 @@ local function make_state_from_board()
         if x and y and type(ch) == "string" and #ch == 1 then b[y][x] = ch end
     end
     return {
-        board = b, white_to_move = (STATE.my_side == "w"),
+        board = b,
+        white_to_move = (STATE.my_side == "w"),
         castling = {
-            wk = b[1][5] == "K" and b[1][8] == "R",
-            wq = b[1][5] == "K" and b[1][1] == "R",
-            bk = b[8][5] == "k" and b[8][8] == "r",
-            bq = b[8][5] == "k" and b[8][1] == "r",
+            wk = STATE.castling.wk, wq = STATE.castling.wq,
+            bk = STATE.castling.bk, bq = STATE.castling.bq,
         },
-        ep_square = nil,
+        ep_square = STATE.ep_square,
     }
 end
 
@@ -744,7 +764,7 @@ local function run_engine_search(state, max_depth, time_ms, multipv, on_progress
 end
 
 -- =========================================================
--- FEN BUILDER
+-- FEN BUILDER (pakai castling + ep tracking akurat)
 -- =========================================================
 local function state_to_fen(state)
     local rows = {}
@@ -783,8 +803,7 @@ local function validate_fen(fen)
     if #parts < 4 then return false end
     local rows = {}
     for r in parts[1]:gmatch("[^/]+") do rows[#rows + 1] = r end
-    if #rows ~= 8 then return false end
-    return true
+    return #rows == 8
 end
 
 local function check_kings(state)
@@ -797,23 +816,24 @@ local function check_kings(state)
 end
 
 -- =========================================================
--- CLOUD EVAL (Lichess)
+-- CLOUD EVAL
 -- =========================================================
-local cloud_cache = {}           -- [fen] = { eval, pvs, depth, knodes, ts }
+local cloud_cache = {}
 
 local function http_get(url)
-    local fn = nil
-    if type(request) == "function" then fn = function(u) return request({Url = u, Method = "GET"}) end
-    elseif type(http_request) == "function" then fn = function(u) return http_request({Url = u, Method = "GET"}) end
-    else return nil, "no http api" end
-    local ok, res = pcall(fn, url)
-    if not ok then return nil, tostring(res) end
-    if type(res) ~= "table" then return nil, "invalid response" end
-    return res.StatusCode or res.Status or 0, res.Body or res.body or ""
+    if type(request) == "function" then
+        local ok, res = pcall(request, {Url = url, Method = "GET"})
+        if ok and type(res) == "table" then return res.StatusCode or 0, res.Body or "" end
+        return 0, ""
+    elseif type(http_request) == "function" then
+        local ok, res = pcall(http_request, {Url = url, Method = "GET"})
+        if ok and type(res) == "table" then return res.StatusCode or 0, res.Body or "" end
+        return 0, ""
+    end
+    return 0, ""
 end
 
 local function convert_cloud_pvs(cloud_pvs)
-    -- returns array of { move={fx,fy,tx,ty}, score=cp }
     local results = {}
     for i, pv in ipairs(cloud_pvs) do
         if type(pv.moves) == "string" then
@@ -826,11 +846,9 @@ local function convert_cloud_pvs(cloud_pvs)
                 if fx and fy and tx and ty then
                     local score = 0
                     if pv.mate then
-                        -- mate from white's POV
                         if pv.mate > 0 then score = MATE - pv.mate * 100
                         else score = -(MATE + pv.mate * 100) end
-                    elseif pv.cp then score = pv.cp
-                    end
+                    elseif pv.cp then score = pv.cp end
                     results[i] = { move = { fx=fx, fy=fy, tx=tx, ty=ty }, score = score, promotion = (#first_move > 4 and first_move:sub(5, 5)) or nil }
                 end
             end
@@ -844,7 +862,6 @@ local function request_cloud_eval(fen, multipv)
         STATE.cloud_fail_count = STATE.cloud_fail_count + 1
         return
     end
-    -- Cache check
     local cached = cloud_cache[fen]
     if cached and (now_s() - cached.ts) < 60 then
         STATE.cloud_hit_count = STATE.cloud_hit_count + 1
@@ -864,12 +881,9 @@ local function request_cloud_eval(fen, multipv)
             local results = convert_cloud_pvs(data.pvs)
             if results[1] then
                 local entry = {
-                    eval = results[1].score,
-                    results = results,
-                    depth = data.depth or 0,
-                    knodes = data.knodes or 0,
-                    ts = now_s(),
-                    source = "cloud",
+                    eval = results[1].score, results = results,
+                    depth = data.depth or 0, knodes = data.knodes or 0,
+                    ts = now_s(), source = "cloud",
                 }
                 cloud_cache[fen] = entry
                 STATE.cloud_result = entry
@@ -882,119 +896,51 @@ local function request_cloud_eval(fen, multipv)
         STATE.cloud_rate_backoff_until = now_s() + 30
         STATE.cloud_fail_count = STATE.cloud_fail_count + 1
     else
-        -- 404 = no cloud eval for this position (fallback to local)
         STATE.cloud_fail_count = STATE.cloud_fail_count + 1
     end
 end
 
 -- =========================================================
--- ARROW (Drawing API primary, Frame fallback)
+-- ARROW — ScreenGui overlay, Frame lines
 -- =========================================================
-local HAS_DRAWING = (type(Drawing) == "table" and type(Drawing.new) == "function")
+local arrow_overlay = nil
+
+local function ensure_arrow_overlay()
+    if arrow_overlay and arrow_overlay.Parent then return arrow_overlay end
+    local pg = lp:FindFirstChild("PlayerGui")
+    if not pg then return nil end
+    -- samakan IgnoreGuiInset dengan ancestor ScreenGui board
+    local board = get_board()
+    local ignore_inset = false
+    if board then
+        local cur = board
+        while cur and cur ~= pg and cur ~= game do
+            if cur:IsA("ScreenGui") then ignore_inset = cur.IgnoreGuiInset; break end
+            cur = cur.Parent
+        end
+    end
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "VonArrowOverlay"
+    gui.IgnoreGuiInset = ignore_inset
+    gui.ResetOnSpawn = false
+    gui.DisplayOrder = 2147483647
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Enabled = true
+    gui.Parent = pg
+    arrow_overlay = gui
+    return gui
+end
 
 local function clear_hint()
     for _, obj in ipairs(STATE.hint_objects) do
-        if obj then
-            if type(obj.Remove) == "function" then pcall(function() obj:Remove() end)
-            elseif type(obj.Destroy) == "function" then pcall(function() obj:Destroy() end) end
-        end
+        if obj and obj.Parent then pcall(function() obj:Destroy() end) end
     end
     STATE.hint_objects = {}
-    if STATE.arrow_layer and STATE.arrow_layer.Parent then
-        pcall(function() STATE.arrow_layer:Destroy() end)
-    end
-    STATE.arrow_layer = nil
 end
 
-local function ensure_arrow_layer(board)
-    if STATE.arrow_layer and STATE.arrow_layer.Parent == board then return STATE.arrow_layer end
-    if STATE.arrow_layer and STATE.arrow_layer.Parent then
-        pcall(function() STATE.arrow_layer:Destroy() end)
-    end
-    local layer = Instance.new("Frame")
-    layer.Name = "VonArrowLayer"
-    layer.Size = UDim2.new(1, 0, 1, 0)
-    layer.BackgroundTransparency = 1
-    layer.BorderSizePixel = 0
-    layer.ClipsDescendants = false
-    layer.ZIndex = 1000
-    layer.Active = false
-    layer.Parent = board
-    STATE.arrow_layer = layer
-    return layer
-end
-
-local function get_ui_scale(obj)
-    local scale = 1
-    local cur = obj
-    while cur and cur ~= game do
-        local us = cur:FindFirstChildOfClass("UIScale")
-        if us then scale = scale * (us.Scale or 1) end
-        cur = cur.Parent
-    end
-    return scale
-end
-
-local function draw_arrow_drawing(from_v, to_v, color, thickness, rank)
-    local dx, dy = to_v.X - from_v.X, to_v.Y - from_v.Y
-    local len = math.sqrt(dx * dx + dy * dy)
-    if len < 2 then return end
-    local ux, uy = dx / len, dy / len
-
-    local head_len = thickness * 3.2
-    local end_x = to_v.X - ux * head_len * 0.85
-    local end_y = to_v.Y - uy * head_len * 0.85
-
-    local glow = Color3.new(color.R * 0.7, color.G * 0.6, color.B * 0.4)
-
-    local glow_line = Drawing.new("Line")
-    glow_line.From = from_v
-    glow_line.To = Vector2.new(end_x, end_y)
-    glow_line.Thickness = math.floor(thickness * 1.8)
-    glow_line.Color = glow
-    glow_line.Transparency = 0.5
-    glow_line.Visible = true
-    STATE.hint_objects[#STATE.hint_objects + 1] = glow_line
-
-    local main = Drawing.new("Line")
-    main.From = from_v
-    main.To = Vector2.new(end_x, end_y)
-    main.Thickness = thickness
-    main.Color = color
-    main.Transparency = 0.05
-    main.Visible = true
-    STATE.hint_objects[#STATE.hint_objects + 1] = main
-
-    local base_ang = math.atan2(uy, ux)
-    local wing_ang = math.rad(40)
-    for _, sign in ipairs({-1, 1}) do
-        local wa = base_ang + math.pi + sign * wing_ang
-        local wx = end_x + math.cos(wa) * head_len
-        local wy = end_y + math.sin(wa) * head_len
-
-        local wing = Drawing.new("Line")
-        wing.From = Vector2.new(end_x, end_y)
-        wing.To = Vector2.new(wx, wy)
-        wing.Thickness = thickness
-        wing.Color = color
-        wing.Transparency = 0.05
-        wing.Visible = true
-        STATE.hint_objects[#STATE.hint_objects + 1] = wing
-
-        local wing_glow = Drawing.new("Line")
-        wing_glow.From = Vector2.new(end_x, end_y)
-        wing_glow.To = Vector2.new(wx, wy)
-        wing_glow.Thickness = math.floor(thickness * 1.8)
-        wing_glow.Color = glow
-        wing_glow.Transparency = 0.5
-        wing_glow.Visible = true
-        STATE.hint_objects[#STATE.hint_objects + 1] = wing_glow
-    end
-end
-
-local function draw_line_frame(layer, ax, ay, bx, by, thick, color, zindex, transp)
+local function draw_line(overlay, ax, ay, bx, by, thick, color, z, transp)
     local dx, dy = bx - ax, by - ay
-    local len = math.sqrt(dx * dx + dy * dy)
+    local len = math.sqrt(dx*dx + dy*dy)
     if len < 1 then return end
     local angle = math.deg(math.atan2(dy, dx))
     local mx, my = (ax + bx) * 0.5, (ay + by) * 0.5
@@ -1006,36 +952,38 @@ local function draw_line_frame(layer, ax, ay, bx, by, thick, color, zindex, tran
     f.BackgroundTransparency = transp or 0
     f.BorderSizePixel = 0
     f.Rotation = angle
-    f.ZIndex = zindex or 1001
+    f.ZIndex = z or 1000
     f.Active = false
-    f.Parent = layer
+    f.Parent = overlay
     STATE.hint_objects[#STATE.hint_objects + 1] = f
 end
 
-local function draw_arrow_frame(layer, fx, fy, tx, ty, color, thickness, rank, ui_scale)
+local function draw_arrow_screen(fx, fy, tx, ty, color, thick, rank)
+    local overlay = ensure_arrow_overlay()
+    if not overlay then return end
     local dx, dy = tx - fx, ty - fy
-    local len = math.sqrt(dx * dx + dy * dy)
+    local len = math.sqrt(dx*dx + dy*dy)
     if len < 2 then return end
     local ux, uy = dx / len, dy / len
-    local head_len = thickness * 3.2
+    local head_len = thick * 3.2
     local end_x = tx - ux * head_len * 0.85
     local end_y = ty - uy * head_len * 0.85
-
     local glow = Color3.new(color.R * 0.7, color.G * 0.6, color.B * 0.4)
-    local z_base = 1000 + (10 - rank) * 3
+    local z = 1000 + (10 - rank) * 3
 
-    draw_line_frame(layer, fx, fy, end_x, end_y, math.floor(thickness * 1.8), glow, z_base, 0.5)
-    draw_line_frame(layer, fx, fy, end_x, end_y, thickness, color, z_base + 2, 0.05)
+    pcall(draw_line, overlay, fx, fy, end_x, end_y, math.floor(thick * 1.8), glow, z, 0.65)
+    pcall(draw_line, overlay, fx, fy, end_x, end_y, thick, color, z + 2, 0.05)
 
     local base_ang = math.atan2(uy, ux)
-    local wing_ang = math.rad(40)
-    for _, sign in ipairs({-1, 1}) do
-        local wa = base_ang + math.pi + sign * wing_ang
-        local wx = end_x + math.cos(wa) * head_len
-        local wy = end_y + math.sin(wa) * head_len
-        draw_line_frame(layer, end_x, end_y, wx, wy, math.floor(thickness * 1.8), glow, z_base, 0.5)
-        draw_line_frame(layer, end_x, end_y, wx, wy, thickness, color, z_base + 2, 0.05)
-    end
+    local wing = math.rad(40)
+    local w1x = end_x + math.cos(base_ang + math.pi + wing) * head_len
+    local w1y = end_y + math.sin(base_ang + math.pi + wing) * head_len
+    local w2x = end_x + math.cos(base_ang + math.pi - wing) * head_len
+    local w2y = end_y + math.sin(base_ang + math.pi - wing) * head_len
+    pcall(draw_line, overlay, end_x, end_y, w1x, w1y, math.floor(thick * 1.8), glow, z, 0.65)
+    pcall(draw_line, overlay, end_x, end_y, w1x, w1y, thick, color, z + 2, 0.05)
+    pcall(draw_line, overlay, end_x, end_y, w2x, w2y, math.floor(thick * 1.8), glow, z, 0.65)
+    pcall(draw_line, overlay, end_x, end_y, w2x, w2y, thick, color, z + 2, 0.05)
 end
 
 local function color_for_eval(eval_white_pov, is_capture, rank)
@@ -1061,9 +1009,7 @@ local function show_arrows(results, record_history)
 
     local sig = ""
     for i, r in ipairs(results) do
-        if r and r.move then
-            sig = sig .. string.format("%d%d%d%d", r.move.fx, r.move.fy, r.move.tx, r.move.ty)
-        end
+        if r and r.move then sig = sig .. string.format("%d%d%d%d", r.move.fx, r.move.fy, r.move.tx, r.move.ty) end
     end
     if sig == last_arrow_sig and not record_history then return end
     last_arrow_sig = sig
@@ -1071,54 +1017,26 @@ local function show_arrows(results, record_history)
     clear_hint()
     STATE.hint_sig = STATE.board_sig
 
-    if HAS_DRAWING then
-        for i, r in ipairs(results) do
-            if r and r.move then
-                local from_sq = xy_to_sq(r.move.fx, r.move.fy)
-                local to_sq = xy_to_sq(r.move.tx, r.move.ty)
-                if from_sq and to_sq then
-                    local from_frame = board:FindFirstChild(from_sq)
-                    local to_frame = board:FindFirstChild(to_sq)
-                    if from_frame and to_frame then
-                        local fp = safe_get(from_frame, "AbsolutePosition", Vector2.new(0,0))
-                        local fs = safe_get(from_frame, "AbsoluteSize", Vector2.new(0,0))
-                        local tp = safe_get(to_frame, "AbsolutePosition", Vector2.new(0,0))
-                        local ts = safe_get(to_frame, "AbsoluteSize", Vector2.new(0,0))
-                        local fv = Vector2.new(fp.X + fs.X * 0.5, fp.Y + fs.Y * 0.5)
-                        local tv = Vector2.new(tp.X + ts.X * 0.5, tp.Y + ts.Y * 0.5)
-                        local is_cap = (STATE.board_map[to_sq] ~= nil and STATE.board_map[to_sq] ~= "")
-                        local col = color_for_eval(r.score, is_cap, i)
-                        local thick = i == 1 and CONFIG.arrow_thickness or math.floor(CONFIG.arrow_thickness * 0.72)
-                        draw_arrow_drawing(fv, tv, col, thick, i)
-                    end
-                end
-            end
-        end
-    else
-        local layer = ensure_arrow_layer(board)
-        local ui_scale = get_ui_scale(board)
-        local bp = safe_get(board, "AbsolutePosition", Vector2.new(0,0))
-        for i, r in ipairs(results) do
-            if r and r.move then
-                local from_sq = xy_to_sq(r.move.fx, r.move.fy)
-                local to_sq = xy_to_sq(r.move.tx, r.move.ty)
-                if from_sq and to_sq then
-                    local from_frame = board:FindFirstChild(from_sq)
-                    local to_frame = board:FindFirstChild(to_sq)
-                    if from_frame and to_frame then
-                        local fp = safe_get(from_frame, "AbsolutePosition", Vector2.new(0,0))
-                        local fs = safe_get(from_frame, "AbsoluteSize", Vector2.new(0,0))
-                        local tp = safe_get(to_frame, "AbsolutePosition", Vector2.new(0,0))
-                        local ts = safe_get(to_frame, "AbsoluteSize", Vector2.new(0,0))
-                        local fx = (fp.X + fs.X * 0.5 - bp.X) / ui_scale
-                        local fy = (fp.Y + fs.Y * 0.5 - bp.Y) / ui_scale
-                        local tx = (tp.X + ts.X * 0.5 - bp.X) / ui_scale
-                        local ty = (tp.Y + ts.Y * 0.5 - bp.Y) / ui_scale
-                        local is_cap = (STATE.board_map[to_sq] ~= nil and STATE.board_map[to_sq] ~= "")
-                        local col = color_for_eval(r.score, is_cap, i)
-                        local thick = i == 1 and CONFIG.arrow_thickness or math.floor(CONFIG.arrow_thickness * 0.72)
-                        draw_arrow_frame(layer, fx, fy, tx, ty, col, thick, i, ui_scale)
-                    end
+    for i, r in ipairs(results) do
+        if r and r.move then
+            local from_sq = xy_to_sq(r.move.fx, r.move.fy)
+            local to_sq = xy_to_sq(r.move.tx, r.move.ty)
+            if from_sq and to_sq then
+                local from_frame = board:FindFirstChild(from_sq)
+                local to_frame = board:FindFirstChild(to_sq)
+                if from_frame and to_frame then
+                    local fp = safe_get(from_frame, "AbsolutePosition", Vector2.new(0,0))
+                    local fs = safe_get(from_frame, "AbsoluteSize", Vector2.new(0,0))
+                    local tp = safe_get(to_frame, "AbsolutePosition", Vector2.new(0,0))
+                    local ts = safe_get(to_frame, "AbsoluteSize", Vector2.new(0,0))
+                    local fx = fp.X + fs.X * 0.5
+                    local fy = fp.Y + fs.Y * 0.5
+                    local tx = tp.X + ts.X * 0.5
+                    local ty = tp.Y + ts.Y * 0.5
+                    local is_cap = (STATE.board_map[to_sq] ~= nil and STATE.board_map[to_sq] ~= "")
+                    local col = color_for_eval(r.score, is_cap, i)
+                    local thick = i == 1 and CONFIG.arrow_thickness or math.floor(CONFIG.arrow_thickness * 0.72)
+                    pcall(draw_arrow_screen, fx, fy, tx, ty, col, thick, i)
                 end
             end
         end
@@ -1140,7 +1058,7 @@ local function show_arrows(results, record_history)
 end
 
 -- =========================================================
--- TURN DETECT + DO MOVE
+-- TURN DETECT + MOVE
 -- =========================================================
 local function get_turn_text_state()
     local _, fs, st = get_board()
@@ -1173,14 +1091,10 @@ local function update_turn_flags()
     if STATE.pieces_found < 8 then return false end
     if STATE.waiting_reflect then
         if STATE.board_map[STATE.last_sent_from] == nil then
-            STATE.waiting_reflect = false
-            STATE.sig_after_our_move = STATE.board_sig
-            return false
+            STATE.waiting_reflect = false; STATE.sig_after_our_move = STATE.board_sig; return false
         end
         if (now_s() - STATE.last_sent_time) > 5 then
-            STATE.waiting_reflect = false
-            STATE.sig_after_our_move = STATE.board_sig
-            return false
+            STATE.waiting_reflect = false; STATE.sig_after_our_move = STATE.board_sig; return false
         end
         return false
     end
@@ -1207,7 +1121,7 @@ local function do_move(from_sq, to_sq, silent)
     end
     local my_white = (STATE.my_side == "w")
     if (piece:match("%u") ~= nil) ~= my_white then
-        if not silent then set_status("Not your piece: " .. tostring(from_sq)) end
+        if not silent then set_status("Not your piece") end
         return false
     end
     local next_ply = STATE.next_our_ply or (my_white and 0 or 1)
@@ -1227,69 +1141,57 @@ local function do_move(from_sq, to_sq, silent)
 end
 
 -- =========================================================
--- COMPUTE + PROGRESSIVE + CLOUD
+-- COMPUTE (pcall-safe, cloud + local)
 -- =========================================================
 local function apply_cloud_result(cloud_entry, sig)
     if not cloud_entry or not cloud_entry.results or not cloud_entry.results[1] then return false end
     if sig ~= STATE.board_sig then return false end
-
     STATE.last_cloud_applied_sig = sig
     STATE.last_best = cloud_entry.results[1]
     STATE.last_eval = cloud_entry.eval
     STATE.last_depth = cloud_entry.depth
     STATE.last_nodes = cloud_entry.knodes * 1000
-    STATE.last_source = cloud_entry.source or "cloud"
+    STATE.last_source = "cloud"
     STATE.last_win_prob = 50 + 50 * math.tanh(cloud_entry.eval / 400)
     STATE.last_multipv = cloud_entry.results
-
-    if CONFIG.show_hint then
-        show_arrows(cloud_entry.results, false)
-    end
+    if CONFIG.show_hint then pcall(show_arrows, cloud_entry.results, false) end
     return true
 end
 
-local function compute_and_act(auto_send)
-    if STATE.busy then return end
-    STATE.busy = true
-    STATE.engine_thinking = true
-
+local function compute_and_act_inner(auto_send)
     scan_board_pieces()
     STATE.my_side = detect_side()
     find_match_id()
     STATE.phase = detect_phase()
-    detect_opening()
 
-    if not CONFIG.engine_enabled or STATE.pieces_found < 2 then
-        STATE.engine_thinking = false
-        STATE.busy = false
-        return
-    end
+    if not CONFIG.engine_enabled or STATE.pieces_found < 2 then return end
 
     local state = make_state_from_board()
     local search_sig = STATE.board_sig
-    local prev_eval = STATE.last_eval or 0
     local t0 = now_s()
 
-    -- Reset cloud state for this search
     STATE.last_cloud_applied_sig = ""
     STATE.cloud_result = nil
     STATE.cloud_result_sig = nil
 
-    -- Start cloud fetch in parallel
     local fen = state_to_fen(state)
     local fen_valid = validate_fen(fen) and check_kings(state)
     local cloud_started = false
     if CONFIG.cloud_enabled and fen_valid then
         cloud_started = true
         STATE.cloud_pending_sig = search_sig
-        task.spawn(function()
-            request_cloud_eval(fen, CONFIG.cloud_multipv)
-        end)
+        task.spawn(function() pcall(request_cloud_eval, fen, CONFIG.cloud_multipv) end)
     end
 
     local local_mv, local_results, local_score, local_depth, local_nodes = nil, {}, 0, 0, 0
-
     if CONFIG.local_fallback then
+        local use_depth = CONFIG.depth
+        local use_time = CONFIG.time_ms
+        -- smart fallback: midgame & cloud started -> lebih dalam sedikit
+        if cloud_started and STATE.pieces_found >= 16 and STATE.pieces_found <= 24 then
+            use_depth = math.max(use_depth, 5)
+            use_time = math.max(use_time, 800)
+        end
         local function on_local_progress(res, sc, d)
             if STATE.last_cloud_applied_sig == search_sig then return end
             if STATE.board_sig ~= search_sig then return end
@@ -1300,14 +1202,11 @@ local function compute_and_act(auto_send)
             STATE.last_source = "local"
             STATE.last_win_prob = 50 + 50 * math.tanh(sc / 400)
             STATE.last_multipv = res
-            if CONFIG.show_hint then show_arrows(res, false) end
+            if CONFIG.show_hint then pcall(show_arrows, res, false) end
         end
-
-        local_mv, local_results, local_score, local_depth, local_nodes = run_engine_search(
-            state, CONFIG.depth, CONFIG.time_ms, CONFIG.multipv, on_local_progress)
+        local_mv, local_results, local_score, local_depth, local_nodes = run_engine_search(state, use_depth, use_time, CONFIG.multipv, on_local_progress)
     end
 
-    -- Wait for cloud (or timeout)
     if cloud_started then
         local wait_until = now_s() + (CONFIG.cloud_timeout_ms / 1000)
         while now_s() < wait_until do
@@ -1317,15 +1216,8 @@ local function compute_and_act(auto_send)
     end
 
     local elapsed = now_s() - t0
-    STATE.engine_thinking = false
+    if STATE.board_sig ~= search_sig then set_status("Board changed"); return end
 
-    if STATE.board_sig ~= search_sig then
-        set_status("Board changed during search")
-        STATE.busy = false
-        return
-    end
-
-    -- Apply cloud if it arrived
     local used_cloud = false
     if STATE.cloud_result and STATE.cloud_result_sig == search_sig then
         used_cloud = apply_cloud_result(STATE.cloud_result, search_sig)
@@ -1340,7 +1232,7 @@ local function compute_and_act(auto_send)
         STATE.last_win_prob = 50 + 50 * math.tanh(local_score / 400)
         STATE.last_multipv = local_results
         STATE.last_nps = local_nodes > 0 and math.floor(local_nodes / math.max(0.05, elapsed)) or 0
-        if CONFIG.show_hint then show_arrows(local_results, true) end
+        if CONFIG.show_hint then pcall(show_arrows, local_results, true) end
     end
 
     if STATE.last_best and STATE.last_best.move then
@@ -1358,13 +1250,21 @@ local function compute_and_act(auto_send)
             end
         end
     end
-
     STATE.last_engine_time = elapsed
+end
+
+local function compute_and_act(auto_send)
+    if STATE.busy then return end
+    STATE.busy = true
+    STATE.engine_thinking = true
+    local ok, err = pcall(compute_and_act_inner, auto_send)
+    if not ok then set_status("err: " .. tostring(err):sub(1, 60)) end
+    STATE.engine_thinking = false
     STATE.busy = false
 end
 
 -- =========================================================
--- UI HELPERS
+-- UI (compact, pcall-safe)
 -- =========================================================
 local function make_drag(frame, handle)
     local dragging, start_pos, frame_pos, moved = false, nil, nil, false
@@ -1472,7 +1372,6 @@ local function add_slider(parent, order, label_text, min_v, max_v, init_v, is_in
     row.LayoutOrder = order
     row.Parent = parent
     local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 8); c.Parent = row
-
     local lbl = Instance.new("TextLabel")
     lbl.Size = UDim2.new(1, -80, 0, 20)
     lbl.Position = UDim2.new(0, 10, 0, 2)
@@ -1483,7 +1382,6 @@ local function add_slider(parent, order, label_text, min_v, max_v, init_v, is_in
     lbl.Font = Enum.Font.GothamBold
     lbl.TextXAlignment = Enum.TextXAlignment.Left
     lbl.Parent = row
-
     local val_lbl = Instance.new("TextLabel")
     val_lbl.Size = UDim2.new(0, 70, 0, 20)
     val_lbl.Position = UDim2.new(1, -78, 0, 2)
@@ -1494,7 +1392,6 @@ local function add_slider(parent, order, label_text, min_v, max_v, init_v, is_in
     val_lbl.Font = Enum.Font.Code
     val_lbl.TextXAlignment = Enum.TextXAlignment.Right
     val_lbl.Parent = row
-
     local bar = Instance.new("TextButton")
     bar.Size = UDim2.new(1, -20, 0, 16)
     bar.Position = UDim2.new(0, 10, 0, 24)
@@ -1504,7 +1401,6 @@ local function add_slider(parent, order, label_text, min_v, max_v, init_v, is_in
     bar.AutoButtonColor = false
     bar.Parent = row
     local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(1, 0); bc.Parent = bar
-
     local fill = Instance.new("Frame")
     local init_alpha = (init_v - min_v) / (max_v - min_v)
     fill.Size = UDim2.new(math.clamp(init_alpha, 0, 1), 0, 1, 0)
@@ -1512,7 +1408,6 @@ local function add_slider(parent, order, label_text, min_v, max_v, init_v, is_in
     fill.BorderSizePixel = 0
     fill.Parent = bar
     local fc = Instance.new("UICorner"); fc.CornerRadius = UDim.new(1, 0); fc.Parent = fill
-
     local dragging = false
     local function update(x)
         local ax, aw = bar.AbsolutePosition.X, bar.AbsoluteSize.X
@@ -1551,7 +1446,6 @@ local function add_toggle(parent, order, label_text, init_val, cb)
     row.LayoutOrder = order
     row.Parent = parent
     local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 8); c.Parent = row
-
     local lbl = Instance.new("TextLabel")
     lbl.Size = UDim2.new(1, -70, 1, 0)
     lbl.Position = UDim2.new(0, 10, 0, 0)
@@ -1562,7 +1456,6 @@ local function add_toggle(parent, order, label_text, init_val, cb)
     lbl.Font = Enum.Font.GothamBold
     lbl.TextXAlignment = Enum.TextXAlignment.Left
     lbl.Parent = row
-
     local btn = Instance.new("TextButton")
     btn.Size = UDim2.new(0, 48, 0, 24)
     btn.Position = UDim2.new(1, -56, 0.5, -12)
@@ -1573,7 +1466,6 @@ local function add_toggle(parent, order, label_text, init_val, cb)
     btn.Active = true
     btn.Parent = row
     local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(1, 0); bc.Parent = btn
-
     local knob = Instance.new("Frame")
     knob.Size = UDim2.new(0, 20, 0, 20)
     knob.Position = init_val and UDim2.new(1, -22, 0.5, -10) or UDim2.new(0, 2, 0.5, -10)
@@ -1581,7 +1473,6 @@ local function add_toggle(parent, order, label_text, init_val, cb)
     knob.BorderSizePixel = 0
     knob.Parent = btn
     local kc = Instance.new("UICorner"); kc.CornerRadius = UDim.new(1, 0); kc.Parent = knob
-
     local state = init_val
     bind_tap(btn, function()
         state = not state
@@ -1592,49 +1483,10 @@ local function add_toggle(parent, order, label_text, init_val, cb)
     return row
 end
 
-local function make_bar_row(parent, order, label_text, value)
-    local row = Instance.new("Frame")
-    row.Size = UDim2.new(1, 0, 0, 22)
-    row.BackgroundColor3 = Color3.fromRGB(28, 30, 38)
-    row.BackgroundTransparency = 0.4
-    row.BorderSizePixel = 0
-    row.LayoutOrder = order
-    row.Parent = parent
-    local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 6); c.Parent = row
-    local lbl = Instance.new("TextLabel")
-    lbl.Size = UDim2.new(0.45, 0, 1, 0)
-    lbl.BackgroundTransparency = 1
-    lbl.Text = label_text
-    lbl.TextColor3 = Color3.fromRGB(200, 210, 230)
-    lbl.TextSize = 11
-    lbl.Font = Enum.Font.Gotham
-    lbl.TextXAlignment = Enum.TextXAlignment.Left
-    lbl.Parent = row
-    local p = Instance.new("UIPadding"); p.PaddingLeft = UDim.new(0, 8); p.Parent = lbl
-    local bar_frame = Instance.new("Frame")
-    bar_frame.Size = UDim2.new(0.5, -10, 0, 10)
-    bar_frame.Position = UDim2.new(0.48, 0, 0.5, -5)
-    bar_frame.BackgroundColor3 = Color3.fromRGB(55, 58, 72)
-    bar_frame.BorderSizePixel = 0
-    bar_frame.Parent = row
-    local bfc = Instance.new("UICorner"); bfc.CornerRadius = UDim.new(1, 0); bfc.Parent = bar_frame
-    local fill = Instance.new("Frame")
-    fill.Size = UDim2.new(math.clamp(value, 0, 1), 0, 1, 0)
-    fill.BackgroundColor3 = Color3.fromRGB(90, 160, 250)
-    fill.BorderSizePixel = 0
-    fill.Parent = bar_frame
-    local fc = Instance.new("UICorner"); fc.CornerRadius = UDim.new(1, 0); fc.Parent = fill
-    return row, fill, lbl
-end
-
--- =========================================================
--- BUILD UI
--- =========================================================
 local function build_ui()
     local pg = lp:WaitForChild("PlayerGui")
     local old = pg:FindFirstChild("VonChessUI")
     if old then old:Destroy() end
-
     local gui = Instance.new("ScreenGui")
     gui.Name = "VonChessUI"
     gui.IgnoreGuiInset = true
@@ -1662,7 +1514,7 @@ local function build_ui()
     STATE.ui.toggle = toggle
 
     local panel = Instance.new("Frame")
-    panel.Size = UDim2.new(0, 320, 0, 540)
+    panel.Size = UDim2.new(0, 320, 0, 520)
     panel.Position = UDim2.new(0, CONFIG.panel_pos.x, 0, CONFIG.panel_pos.y)
     panel.BackgroundColor3 = Color3.fromRGB(16, 18, 24)
     panel.BackgroundTransparency = 0.04
@@ -1684,29 +1536,17 @@ local function build_ui()
     header.ZIndex = 12
     header.Parent = panel
     local hc = Instance.new("UICorner"); hc.CornerRadius = UDim.new(0, 14); hc.Parent = header
-
     local title = Instance.new("TextLabel")
     title.Size = UDim2.new(1, -60, 1, 0)
     title.Position = UDim2.new(0, 12, 0, 0)
     title.BackgroundTransparency = 1
-    title.Text = "♞ VON CHESS v14"
+    title.Text = "♞ VON CHESS v15"
     title.TextColor3 = Color3.fromRGB(240, 245, 250)
     title.TextSize = 14
     title.Font = Enum.Font.GothamBold
     title.TextXAlignment = Enum.TextXAlignment.Left
     title.ZIndex = 13
     title.Parent = header
-
-    local status_dot = Instance.new("Frame")
-    status_dot.Size = UDim2.new(0, 8, 0, 8)
-    status_dot.Position = UDim2.new(1, -68, 0.5, -4)
-    status_dot.BackgroundColor3 = Color3.fromRGB(80, 220, 120)
-    status_dot.BorderSizePixel = 0
-    status_dot.ZIndex = 13
-    status_dot.Parent = header
-    local sdc = Instance.new("UICorner"); sdc.CornerRadius = UDim.new(1, 0); sdc.Parent = status_dot
-    STATE.ui.status_dot = status_dot
-
     local close_btn = Instance.new("TextButton")
     close_btn.Size = UDim2.new(0, 28, 0, 26)
     close_btn.Position = UDim2.new(1, -36, 0.5, -13)
@@ -1737,7 +1577,6 @@ local function build_ui()
     }
     STATE.ui.tab_buttons = {}
     STATE.ui.tab_contents = {}
-
     local tab_width = (320 - 16 - 16) / 6
     for i, t in ipairs(TABS) do
         local tb = Instance.new("TextButton")
@@ -1797,18 +1636,16 @@ local function build_ui()
         end)
     end
 
-    -- OVR tab
     local ovr = STATE.ui.tab_contents.OVR
     STATE.ui.ovr_status = add_label(ovr, 1, "—", Color3.fromRGB(180, 210, 255), 60, true)
     STATE.ui.ovr_source = add_label(ovr, 2, "ENGINE: —", Color3.fromRGB(255, 220, 100), 24, true)
     STATE.ui.ovr_eval = add_label(ovr, 3, "EVAL — · WIN —", Color3.fromRGB(255, 220, 100), 30, true)
     STATE.ui.ovr_best = add_label(ovr, 4, "Best: —", Color3.fromRGB(120, 255, 130), 26, true)
     STATE.ui.ovr_match = add_label(ovr, 5, "Match: ? · Side: ?", Color3.fromRGB(160, 180, 210), 24, true)
-    STATE.ui.ovr_phase = add_label(ovr, 6, "Phase: ? · Opening: —", Color3.fromRGB(160, 180, 210), 24, true)
-    STATE.ui.ovr_turn = add_label(ovr, 7, "Turn: —", Color3.fromRGB(160, 180, 210), 24, true)
+    STATE.ui.ovr_phase = add_label(ovr, 6, "Phase: ? · Castling: —", Color3.fromRGB(160, 180, 210), 24, true)
     add_toggle(ovr, 10, "Auto Play", CONFIG.auto_play, function(v)
         CONFIG.auto_play = v
-        if v then STATE.cooldown_until = 0; STATE.waiting_reflect = false; STATE.hint_sig = "" end
+        if v then STATE.cooldown_until = 0; STATE.waiting_reflect = false; STATE.hint_sig = ""; last_arrow_sig = "" end
     end)
     add_btn(ovr, 11, "Scan + Analyze Now", Color3.fromRGB(80, 130, 220), function()
         STATE.cooldown_until = 0; STATE.waiting_reflect = false; STATE.hint_sig = ""; last_arrow_sig = ""
@@ -1819,20 +1656,17 @@ local function build_ui()
         if not v then clear_hint(); STATE.hint_sig = ""; last_arrow_sig = "" end
     end)
 
-    -- ENG tab
     local eng = STATE.ui.tab_contents.ENG
     STATE.ui.eng_status = add_label(eng, 1, "Engine: idle", Color3.fromRGB(180, 210, 255), 24, true)
     STATE.ui.eng_cloud = add_label(eng, 2, "☁ Cloud: —", Color3.fromRGB(120, 220, 255), 80, true)
-    STATE.ui.eng_local = add_label(eng, 3, "♞ Local: —", Color3.fromRGB(180, 210, 240), 90, true)
-    STATE.ui.eng_multipv = add_label(eng, 4, "MultiPV: —", Color3.fromRGB(180, 220, 200), 80, true)
+    STATE.ui.eng_local = add_label(eng, 3, "♞ Local: —", Color3.fromRGB(180, 210, 240), 80, true)
     add_toggle(eng, 10, "Cloud Engine (Lichess)", CONFIG.cloud_enabled, function(v) CONFIG.cloud_enabled = v end)
     add_toggle(eng, 11, "Local Fallback", CONFIG.local_fallback, function(v) CONFIG.local_fallback = v end)
     add_slider(eng, 12, "Local Depth", 1, 5, CONFIG.depth, true, function(v) CONFIG.depth = v end)
     add_slider(eng, 13, "Local Time (ms)", 100, 1500, CONFIG.time_ms, true, function(v) CONFIG.time_ms = v end)
     add_slider(eng, 14, "MultiPV", 1, 5, CONFIG.multipv, true, function(v) CONFIG.multipv = v end)
-    add_slider(eng, 15, "Cloud Timeout (ms)", 300, 3000, CONFIG.cloud_timeout_ms, true, function(v) CONFIG.cloud_timeout_ms = v end)
+    add_slider(eng, 15, "Cloud Timeout (ms)", 300, 4000, CONFIG.cloud_timeout_ms, true, function(v) CONFIG.cloud_timeout_ms = v end)
 
-    -- ARR tab
     local arr = STATE.ui.tab_contents.ARR
     add_toggle(arr, 1, "Show Hints", CONFIG.show_hint, function(v)
         CONFIG.show_hint = v
@@ -1843,33 +1677,18 @@ local function build_ui()
         clear_hint(); STATE.hint_sig = ""; last_arrow_sig = ""
     end)
     STATE.ui.arr_hist = add_label(arr, 4, "History: —", Color3.fromRGB(180, 210, 255), 100, true)
-    STATE.ui.arr_engine_type = add_label(arr, 5, "Arrow API: —", Color3.fromRGB(180, 210, 255), 24, true)
 
-    -- GM tab
     local gm = STATE.ui.tab_contents.GM
     STATE.ui.gm_name = add_label(gm, 1, "Profile: —", Color3.fromRGB(255, 220, 100), 26, true)
     STATE.ui.gm_style = add_label(gm, 2, "Style: — · Personality: —", Color3.fromRGB(180, 210, 255), 24, true)
-    STATE.ui.gm_bars = {}
-    local bar_order = 10
-    local function add_profile_bar(key, label)
-        local _, fill = make_bar_row(gm, bar_order, label, 0.5)
-        STATE.ui.gm_bars[key] = fill
-        bar_order = bar_order + 1
-    end
-    add_profile_bar("aggression", "Aggression")
-    add_profile_bar("creativity", "Creativity")
-    add_profile_bar("risk", "Risk")
-    add_profile_bar("positional", "Positional")
-    add_profile_bar("tactical", "Tactical")
-    add_profile_bar("endgame", "Endgame")
-
-    local update_gm_tab
     local profile_order = { "universal", "positional", "tactical", "attacking", "defensive", "endgame", "creative" }
     STATE.ui.gm_profile_btns = {}
     for i, pid in ipairs(profile_order) do
         local prof = PROFILES[pid]
         local btn = add_btn(gm, 20 + i, "▸ " .. prof.name, Color3.fromRGB(60, 80, 130), function()
-            CONFIG.profile = pid; save_config(); update_gm_tab()
+            CONFIG.profile = pid; save_config()
+            if STATE.ui.gm_name then STATE.ui.gm_name.Text = "Profile: " .. prof.name end
+            if STATE.ui.gm_style then STATE.ui.gm_style.Text = "Style: " .. prof.style .. " · Personality: " .. prof.personality end
             for other_id, other_btn in pairs(STATE.ui.gm_profile_btns) do
                 other_btn.BackgroundColor3 = other_id == pid and Color3.fromRGB(90, 130, 220) or Color3.fromRGB(60, 80, 130)
             end
@@ -1878,14 +1697,9 @@ local function build_ui()
         if pid == CONFIG.profile then btn.BackgroundColor3 = Color3.fromRGB(90, 130, 220) end
     end
 
-    STATE.ui.gm_commentary = add_label(gm, 30, "—", Color3.fromRGB(220, 230, 250), 120, false)
-
-    -- HIS
     local his = STATE.ui.tab_contents.HIS
-    STATE.ui.his_quality = add_label(his, 1, "Move quality: —", Color3.fromRGB(180, 210, 255), 220, true)
-    STATE.ui.his_eval = add_label(his, 2, "Eval history: —", Color3.fromRGB(180, 210, 255), 60, true)
+    STATE.ui.his_eval = add_label(his, 1, "Eval history: —", Color3.fromRGB(180, 210, 255), 80, true)
 
-    -- SYS
     local sys = STATE.ui.tab_contents.SYS
     STATE.ui.sys_perf = add_label(sys, 1, "FPS: —", Color3.fromRGB(180, 210, 255), 100, true)
     STATE.ui.sys_cloud = add_label(sys, 2, "Cloud: —", Color3.fromRGB(180, 210, 255), 80, true)
@@ -1899,21 +1713,16 @@ local function build_ui()
         save_config()
     end)
 
-    update_gm_tab = function()
+    if STATE.ui.gm_name then
         local prof = current_profile()
-        if STATE.ui.gm_name then STATE.ui.gm_name.Text = "Profile: " .. prof.name end
-        if STATE.ui.gm_style then STATE.ui.gm_style.Text = "Style: " .. prof.style .. " · Personality: " .. prof.personality end
-        for key, fill in pairs(STATE.ui.gm_bars) do
-            fill.Size = UDim2.new(math.clamp(prof.bars[key] or 0.5, 0, 1), 0, 1, 0)
-        end
+        STATE.ui.gm_name.Text = "Profile: " .. prof.name
+        STATE.ui.gm_style.Text = "Style: " .. prof.style .. " · Personality: " .. prof.personality
     end
-    STATE.ui.update_gm_tab = update_gm_tab
-    update_gm_tab()
 end
 
 task.spawn(function()
     local ok, err = pcall(build_ui)
-    if not ok then print("[VON] UI err:", err) end
+    if not ok then print("[VON15] UI err:", err) end
 end)
 
 -- =========================================================
@@ -1934,17 +1743,15 @@ local conn = RunService.Heartbeat:Connect(function(dt)
     scan_acc = scan_acc + dt
     if scan_acc >= 0.3 then
         scan_acc = 0
-        scan_board_pieces()
+        pcall(scan_board_pieces)
         STATE.my_side = detect_side()
         find_match_id()
         STATE.phase = detect_phase()
-        detect_opening()
     end
 
-    -- Cloud watcher: apply cloud result if it arrived mid-search or after
     if STATE.cloud_result and STATE.cloud_result_sig and STATE.cloud_result_sig == STATE.board_sig
        and STATE.last_cloud_applied_sig ~= STATE.board_sig then
-        apply_cloud_result(STATE.cloud_result, STATE.board_sig)
+        pcall(apply_cloud_result, STATE.cloud_result, STATE.board_sig)
     end
 
     if STATE.hint_sig ~= "" and STATE.board_sig ~= STATE.hint_sig then
@@ -1961,8 +1768,7 @@ local conn = RunService.Heartbeat:Connect(function(dt)
                 tostring(STATE.match_id or "?"), tostring(STATE.ply or "?"),
                 STATE.pieces_found, STATE.status_text)
             local src_label = STATE.last_source == "cloud" and "☁ Stockfish (cloud)"
-                or STATE.last_source == "local" and "♞ Local Lua"
-                or "—"
+                or STATE.last_source == "local" and "♞ Local Lua" or "—"
             ui.ovr_source.Text = "ENGINE: " .. src_label
             ui.ovr_eval.Text = string.format("EVAL %+.2f · WIN %.0f%%", STATE.last_eval / 100, STATE.last_win_prob)
             if STATE.last_best and STATE.last_best.move then
@@ -1972,10 +1778,15 @@ local conn = RunService.Heartbeat:Connect(function(dt)
             end
             ui.ovr_match.Text = string.format("Match: %s · Side: %s",
                 tostring(STATE.match_id or "?"), STATE.my_side == "w" and "WHITE" or "BLACK")
-            local op_name = STATE.opening and (STATE.opening.name .. " · " .. STATE.opening.eco) or "—"
-            ui.ovr_phase.Text = string.format("Phase: %s · Opening: %s", STATE.phase, op_name)
-            ui.ovr_turn.Text = string.format("Turn: %s (you: %s)",
-                turn and "YOUR MOVE" or "waiting", STATE.my_side == "w" and "white" or "black")
+            local cast_str = ""
+            if STATE.castling.wk then cast_str = cast_str .. "K" end
+            if STATE.castling.wq then cast_str = cast_str .. "Q" end
+            if STATE.castling.bk then cast_str = cast_str .. "k" end
+            if STATE.castling.bq then cast_str = cast_str .. "q" end
+            if cast_str == "" then cast_str = "-" end
+            local ep_str = STATE.ep_square and (xy_to_sq(STATE.ep_square[1], STATE.ep_square[2]) or "-") or "-"
+            ui.ovr_phase.Text = string.format("Phase: %s · Castling: %s · EP: %s",
+                STATE.phase, cast_str, ep_str)
         end)
     end
 
@@ -1984,36 +1795,17 @@ local conn = RunService.Heartbeat:Connect(function(dt)
             ui.eng_status.Text = STATE.engine_thinking and "Engine: thinking..." or ("Engine: " .. (CONFIG.engine_enabled and "idle" or "OFF"))
             local cloud_ok = STATE.last_source == "cloud"
             local cloud_icon = cloud_ok and "☁ ACTIVE" or (CONFIG.cloud_enabled and "☁ standby" or "☁ OFF")
-            local cloud_lines = {
+            ui.eng_cloud.Text = table.concat({
                 cloud_icon,
-                string.format("eval: %+.2f  depth: %d  knodes: %d",
-                    STATE.last_eval / 100, STATE.last_depth, math.floor(STATE.last_nodes / 1000)),
-                string.format("lat: %.0fms · backoff: %s",
-                    STATE.cloud_last_latency_ms,
-                    STATE.cloud_rate_backoff_until > now_s() and string.format("%.0fs", STATE.cloud_rate_backoff_until - now_s()) or "no"),
-            }
-            ui.eng_cloud.Text = table.concat(cloud_lines, "\n")
-
+                string.format("eval: %+.2f  depth: %d  knodes: %d", STATE.last_eval / 100, STATE.last_depth, math.floor(STATE.last_nodes / 1000)),
+                string.format("lat: %.0fms", STATE.cloud_last_latency_ms),
+            }, "\n")
             local local_ok = STATE.last_source == "local"
-            local local_lines = {
+            ui.eng_local.Text = table.concat({
                 local_ok and "♞ ACTIVE" or "♞ standby",
                 string.format("eval: %+.2f  depth: %d", STATE.last_eval / 100, STATE.last_depth),
-                string.format("nodes: %d  nps: %d  time: %dms",
-                    STATE.last_nodes, STATE.last_nps, math.floor(STATE.last_engine_time * 1000)),
-            }
-            ui.eng_local.Text = table.concat(local_lines, "\n")
-
-            local mv_lines = {}
-            for i = 1, math.min(#STATE.last_multipv, 5) do
-                local r = STATE.last_multipv[i]
-                if r and r.move then
-                    local f = xy_to_sq(r.move.fx, r.move.fy)
-                    local t = xy_to_sq(r.move.tx, r.move.ty)
-                    mv_lines[#mv_lines + 1] = string.format("#%d %s→%s  %+.2f", i, tostring(f), tostring(t), r.score / 100)
-                end
-            end
-            if #mv_lines == 0 then mv_lines[1] = "—" end
-            ui.eng_multipv.Text = "MultiPV:\n" .. table.concat(mv_lines, "\n")
+                string.format("nodes: %d  nps: %d  time: %dms", STATE.last_nodes, STATE.last_nps, math.floor(STATE.last_engine_time * 1000)),
+            }, "\n")
         end)
     end
 
@@ -2026,22 +1818,10 @@ local conn = RunService.Heartbeat:Connect(function(dt)
             end
             if #lines == 0 then lines[1] = "—" end
             ui.arr_hist.Text = "History:\n" .. table.concat(lines, "\n")
-            ui.arr_engine_type.Text = "Arrow API: " .. (HAS_DRAWING and "Drawing (screen space)" or "Frame (board-relative)")
         end)
     end
 
-    if ui.gm_commentary and STATE.last_best and STATE.last_best.move then
-        pcall(function()
-            local from_sq = xy_to_sq(STATE.last_best.move.fx, STATE.last_best.move.fy)
-            local to_sq = xy_to_sq(STATE.last_best.move.tx, STATE.last_best.move.ty)
-            local src = STATE.last_source == "cloud" and "Stockfish Cloud" or "Local Lua"
-            ui.gm_commentary.Text = string.format("[%s · d%d] Recommend %s→%s · eval %+.2f · win %.0f%%",
-                src, STATE.last_depth, tostring(from_sq), tostring(to_sq),
-                STATE.last_eval / 100, STATE.last_win_prob)
-        end)
-    end
-
-    if ui.his_quality then
+    if ui.his_eval then
         pcall(function()
             local lines = {}
             for i = math.max(1, #STATE.eval_history - 15), #STATE.eval_history do
@@ -2084,34 +1864,30 @@ end)
 local function unload()
     if conn then conn:Disconnect() end
     clear_hint()
+    if arrow_overlay then pcall(function() arrow_overlay:Destroy() end) end
     if STATE.ui.gui then STATE.ui.gui:Destroy() end
     CONFIG.auto_play = false
     save_config()
 end
 
 _G.von_chess_unload = unload
-_G.von_chess_config = CONFIG
-_G.von_chess_state = STATE
 _G.von_chess_scan = scan_board_pieces
 _G.von_chess_move = do_move
 _G.von_chess_analyze = compute_and_act
-_G.von_chess_test_cloud = function()
-    local state = make_state_from_board()
-    local fen = state_to_fen(state)
-    print("[TEST] FEN:", fen)
-    print("[TEST] valid:", validate_fen(fen), "kings:", check_kings(state))
-    request_cloud_eval(fen, 3)
-    task.wait(2)
-    if STATE.cloud_result then
-        print("[TEST] cloud eval:", STATE.cloud_result.eval / 100, "depth:", STATE.cloud_result.depth, "knodes:", STATE.cloud_result.knodes)
-        for i, r in ipairs(STATE.cloud_result.results) do
-            local f = xy_to_sq(r.move.fx, r.move.fy)
-            local t = xy_to_sq(r.move.tx, r.move.ty)
-            print("[TEST] pv" .. i, f, t, r.score / 100)
-        end
-    else
-        print("[TEST] cloud failed")
-    end
+_G.von_chess_fen = function()
+    local st = make_state_from_board()
+    local fen = state_to_fen(st)
+    print("[FEN]", fen, "valid:", validate_fen(fen), "kings:", check_kings(st))
+    return fen
+end
+_G.von_chess_diag = function()
+    print("[DIAG] busy:", STATE.busy, "source:", STATE.last_source, "eval:", STATE.last_eval,
+        "depth:", STATE.last_depth, "best:", STATE.last_best ~= nil,
+        "cloud_res:", STATE.cloud_result ~= nil, "reqs:", STATE.cloud_req_count,
+        "hits:", STATE.cloud_hit_count, "fails:", STATE.cloud_fail_count)
+    print("[DIAG] castling:", STATE.castling.wk, STATE.castling.wq, STATE.castling.bk, STATE.castling.bq,
+        "ep:", STATE.ep_square and (STATE.ep_square[1] .. "," .. STATE.ep_square[2]) or "nil")
+    print("[DIAG] pieces:", STATE.pieces_found, "board_sig len:", #STATE.board_sig)
 end
 
 return { unload = unload, config = CONFIG, state = STATE }
