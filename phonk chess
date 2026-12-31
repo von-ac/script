@@ -1,10 +1,7 @@
--- von_chess_v16.lua
--- standalone v16. coexists with v15. no shared state, no shared GUI names, no shared save file.
--- load guard prevents double-load v16.
--- unload: _G.v16_unload()
--- api:    _G.v16_diag() _G.v16_fen() _G.v16_scan() _G.v16_analyze() _G.v16_move(from,to) _G.v16_set_ply(n)
+-- von_chess_v16.lua (v16.1 arrow fix)
+-- auto-unloads prior v16 if loaded. v15 untouched.
 
-if _G.v16_loaded then return end
+if _G.v16_unload then pcall(_G.v16_unload) end
 _G.v16_loaded = true
 
 local Players = game:GetService("Players")
@@ -15,7 +12,7 @@ local HttpService = game:GetService("HttpService")
 local lp = Players.LocalPlayer
 
 local bit32 = bit32
-local band, bor, bxor, lshift, rshift = bit32.band, bit32.bor, bit32.bxor, bit32.lshift, bit32.rshift
+local band, bor, bxor, lshift, rshift, bnot = bit32.band, bit32.bor, bit32.bxor, bit32.lshift, bit32.rshift, bit32.bnot
 local floor, abs, sqrt, atan2, deg, tanh = math.floor, math.abs, math.sqrt, math.atan2, math.deg, math.tanh
 local min, max, clamp = math.min, math.max, math.clamp
 
@@ -64,12 +61,11 @@ local STATE = {
     match_id = nil, ply = nil, next_our_ply = nil, my_side = "w",
     ply_by_match = {}, last_match_sig = "",
 
-    board_array = {},      -- 0..63 encoded piece (0 empty, 1..6 white, 9..14 black)
-    board_map = {},        -- sq_name -> piece char (debug/compat)
+    board_array = {},
+    board_map = {},
     board_sig = 0, prev_board_sig = 0, pieces_found = 0, scan_time_ms = 0,
     rect_cache = nil, rect_cache_ts = 0, rect_cache_size = nil,
-    descendant_dirty = true, desc_conns = {},
-    vis_cache = {},        -- per-scan visible cache (reset each scan)
+    vis_cache = {},
 
     castling = { wk=true, wq=true, bk=true, bq=true },
     ep_square = nil,
@@ -91,7 +87,7 @@ local STATE = {
     cloud_last_latency_ms = 0, cloud_rate_backoff_until = 0, cloud_consec_429 = 0,
 
     last_sent_from = nil, last_sent_to = nil, last_sent_time = 0,
-    waiting_reflect = false, sig_after_our_move = "",
+    waiting_reflect = false, sig_after_our_move = 0,
     orig_namecall = nil,
 
     ui = {},
@@ -102,8 +98,8 @@ local STATE = {
     arrow_layer = nil,
     arrow_pool = {},
     arrow_pool_used = 0,
-    last_arrow_sig = "",
-    hint_sig = "",
+    last_arrow_sig = -1,
+    hint_sig = 0,
 
     last_scan_ts = 0, last_turn_ts = 0, last_ui_ts = 0,
     last_match_end_ts = 0, last_cloud_apply_ts = 0,
@@ -153,11 +149,8 @@ local function safe_get(obj, prop, default)
 end
 
 -- =========================================================
--- 05 BOARD MODEL (flat 0-based, 0..63)
+-- 05 BOARD MODEL (flat 0..63)
 -- =========================================================
--- idx = y*8 + x, x=0..7 file a..h, y=0..7 rank 1..8. a1=0, h8=63.
--- white 1..6, black 9..14. piece & 7 = type, piece >= 8 = black.
-
 local P_WP, P_WN, P_WB, P_WR, P_WQ, P_WK = 1, 2, 3, 4, 5, 6
 local P_BP, P_BN, P_BB, P_BR, P_BQ, P_BK = 9, 10, 11, 12, 13, 14
 
@@ -182,7 +175,7 @@ local CODE_TO_CHAR = {
 }
 
 -- =========================================================
--- 06 ATTACK TABLES (precomputed once)
+-- 06 ATTACK TABLES
 -- =========================================================
 local KNIGHT_ATT, KING_ATT, PAWN_ATT_W, PAWN_ATT_B, RAYS = {}, {}, {}, {}, {}
 local RAY_DIRS = {{0,1},{0,-1},{1,0},{-1,0},{1,1},{-1,1},{1,-1},{-1,-1}}
@@ -233,14 +226,12 @@ for idx = 0, 63 do
 end
 
 -- =========================================================
--- ZOBRIST (32-bit single)
+-- ZOBRIST
 -- =========================================================
 local function rand32() return math.random(0, 2147483647) end
-
 local ZOB = { piece = {}, side = rand32(), castle = {}, ep = {} }
 for pt = 1, 14 do
-    if pt == 7 or pt == 8 then ZOB.piece[pt] = nil
-    else
+    if pt ~= 7 and pt ~= 8 then
         ZOB.piece[pt] = {}
         for s = 0, 63 do ZOB.piece[pt][s] = rand32() end
     end
@@ -249,69 +240,33 @@ for i = 0, 15 do ZOB.castle[i] = rand32() end
 for i = 0, 63 do ZOB.ep[i] = rand32() end
 
 -- =========================================================
--- EVAL tables (incremental acc via PST_W / PST_B)
+-- EVAL tables
 -- =========================================================
 local PVAL = {0, 100, 320, 330, 500, 900, 20000}
 local PST_SRC = {
     [1] = {
-        {0,0,0,0,0,0,0,0},
-        {50,50,50,50,50,50,50,50},
-        {10,10,20,30,30,20,10,10},
-        {5,5,10,25,25,10,5,5},
-        {0,0,0,20,20,0,0,0},
-        {5,-5,-10,0,0,-10,-5,5},
-        {5,10,10,-20,-20,10,10,5},
-        {0,0,0,0,0,0,0,0},
+        {0,0,0,0,0,0,0,0},{50,50,50,50,50,50,50,50},{10,10,20,30,30,20,10,10},{5,5,10,25,25,10,5,5},
+        {0,0,0,20,20,0,0,0},{5,-5,-10,0,0,-10,-5,5},{5,10,10,-20,-20,10,10,5},{0,0,0,0,0,0,0,0},
     },
     [2] = {
-        {-50,-40,-30,-30,-30,-30,-40,-50},
-        {-40,-20,0,0,0,0,-20,-40},
-        {-30,0,10,15,15,10,0,-30},
-        {-30,5,15,20,20,15,5,-30},
-        {-30,0,15,20,20,15,0,-30},
-        {-30,5,10,15,15,10,5,-30},
-        {-40,-20,0,5,5,0,-20,-40},
-        {-50,-40,-30,-30,-30,-30,-40,-50},
+        {-50,-40,-30,-30,-30,-30,-40,-50},{-40,-20,0,0,0,0,-20,-40},{-30,0,10,15,15,10,0,-30},{-30,5,15,20,20,15,5,-30},
+        {-30,0,15,20,20,15,0,-30},{-30,5,10,15,15,10,5,-30},{-40,-20,0,5,5,0,-20,-40},{-50,-40,-30,-30,-30,-30,-40,-50},
     },
     [3] = {
-        {-20,-10,-10,-10,-10,-10,-10,-20},
-        {-10,0,0,0,0,0,0,-10},
-        {-10,0,5,10,10,5,0,-10},
-        {-10,5,5,10,10,5,5,-10},
-        {-10,0,10,10,10,10,0,-10},
-        {-10,10,10,10,10,10,10,-10},
-        {-10,5,0,0,0,0,5,-10},
-        {-20,-10,-10,-10,-10,-10,-10,-20},
+        {-20,-10,-10,-10,-10,-10,-10,-20},{-10,0,0,0,0,0,0,-10},{-10,0,5,10,10,5,0,-10},{-10,5,5,10,10,5,5,-10},
+        {-10,0,10,10,10,10,0,-10},{-10,10,10,10,10,10,10,-10},{-10,5,0,0,0,0,5,-10},{-20,-10,-10,-10,-10,-10,-10,-20},
     },
     [4] = {
-        {0,0,0,0,0,0,0,0},
-        {5,10,10,10,10,10,10,5},
-        {-5,0,0,0,0,0,0,-5},
-        {-5,0,0,0,0,0,0,-5},
-        {-5,0,0,0,0,0,0,-5},
-        {-5,0,0,0,0,0,0,-5},
-        {-5,0,0,0,0,0,0,-5},
-        {0,0,0,5,5,0,0,0},
+        {0,0,0,0,0,0,0,0},{5,10,10,10,10,10,10,5},{-5,0,0,0,0,0,0,-5},{-5,0,0,0,0,0,0,-5},
+        {-5,0,0,0,0,0,0,-5},{-5,0,0,0,0,0,0,-5},{-5,0,0,0,0,0,0,-5},{0,0,0,5,5,0,0,0},
     },
     [5] = {
-        {-20,-10,-10,-5,-5,-10,-10,-20},
-        {-10,0,0,0,0,0,0,-10},
-        {-10,0,5,5,5,5,0,-10},
-        {-5,0,5,5,5,5,0,-5},
-        {0,0,5,5,5,5,0,-5},
-        {-10,5,5,5,5,5,0,-10},
-        {-10,0,5,0,0,0,0,-10},
-        {-20,-10,-10,-5,-5,-10,-10,-20},
+        {-20,-10,-10,-5,-5,-10,-10,-20},{-10,0,0,0,0,0,0,-10},{-10,0,5,5,5,5,0,-10},{-5,0,5,5,5,5,0,-5},
+        {0,0,5,5,5,5,0,-5},{-10,5,5,5,5,5,0,-10},{-10,0,5,0,0,0,0,-10},{-20,-10,-10,-5,-5,-10,-10,-20},
     },
     [6] = {
-        {-30,-40,-40,-50,-50,-40,-40,-30},
-        {-30,-40,-40,-50,-50,-40,-40,-30},
-        {-30,-40,-40,-50,-50,-40,-40,-30},
-        {-30,-40,-40,-50,-50,-40,-40,-30},
-        {-20,-30,-30,-40,-40,-30,-30,-20},
-        {-10,-20,-20,-20,-20,-20,-20,-10},
-        {20,20,0,0,0,0,20,20},
-        {20,30,10,0,0,10,30,20},
+        {-30,-40,-40,-50,-50,-40,-40,-30},{-30,-40,-40,-50,-50,-40,-40,-30},{-30,-40,-40,-50,-50,-40,-40,-30},{-30,-40,-40,-50,-50,-40,-40,-30},
+        {-20,-30,-30,-40,-40,-30,-30,-20},{-10,-20,-20,-20,-20,-20,-20,-10},{20,20,0,0,0,0,20,20},{20,30,10,0,0,10,30,20},
     },
 }
 local PST_W, PST_B = {}, {}
@@ -320,24 +275,17 @@ for pt = 1, 6 do
     PST_B[pt] = {}
     for sq = 0, 63 do
         local x, y = band(sq, 7), rshift(sq, 3)
-        local row_w = 7 - y
-        local row_b = y
-        PST_W[pt][sq] = PVAL[pt] + PST_SRC[pt][row_w + 1][x + 1]
-        PST_B[pt][sq] = PVAL[pt] + PST_SRC[pt][row_b + 1][x + 1]
+        PST_W[pt][sq] = PVAL[pt] + PST_SRC[pt][7 - y + 1][x + 1]
+        PST_B[pt][sq] = PVAL[pt] + PST_SRC[pt][y + 1][x + 1]
     end
 end
 
 -- =========================================================
--- 07 MOVE PACK (19 bits)
--- bits 0-5 from, 6-11 to, 12-14 promo (0 none, 1 N, 2 B, 3 R, 4 Q), 15 cap, 16 ep, 17 castle_k, 18 castle_q
+-- 07 MOVE PACK
 -- =========================================================
 local function pack_move(from, to, promo, flags)
     return bor(bor(bor(from, lshift(to, 6)), lshift(promo, 12)), lshift(flags, 15))
 end
-local function m_from(m) return band(m, 0x3F) end
-local function m_to(m) return band(rshift(m, 6), 0x3F) end
-local function m_promo(m) return band(rshift(m, 12), 0x7) end
-local function m_flags(m) return band(rshift(m, 15), 0x1F) end
 local F_CAP, F_EP, F_CK, F_CQ = 1, 2, 4, 8
 
 -- =========================================================
@@ -521,7 +469,7 @@ local function gen_pseudo(st, out, caps_only)
 end
 
 -- =========================================================
--- 09 MAKE / UNMAKE (incremental)
+-- 09 MAKE / UNMAKE
 -- =========================================================
 local undo_len = 0
 local u_move, u_captured, u_cap_sq, u_castle, u_ep, u_halfmove, u_z, u_aw, u_ab, u_kw, u_kb = {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
@@ -556,15 +504,11 @@ local function make_move(st, m)
     u_kb[undo_len] = st.king_sq.b
 
     local mover_white = st.white
-
-    -- zobrist: remove piece from from
     st.z = bxor(st.z, ZOB.piece[piece][from])
-    -- acc: remove piece from from
     local pt = band(piece, 7)
     local val_from = (piece < 8) and PST_W[pt][from] or PST_B[pt][from]
     if piece < 8 then st.acc_w = st.acc_w - val_from else st.acc_b = st.acc_b - val_from end
 
-    -- remove captured (regular or ep)
     if captured ~= 0 then
         st.z = bxor(st.z, ZOB.piece[captured][cap_sq])
         local cpt = band(captured, 7)
@@ -572,7 +516,6 @@ local function make_move(st, m)
         if captured < 8 then st.acc_w = st.acc_w - cval else st.acc_b = st.acc_b - cval end
     end
 
-    -- place moved piece (or promo)
     local new_piece = promo ~= 0 and (mover_white and promo or (promo + 8)) or piece
     st.b[from] = 0
     st.b[to] = new_piece
@@ -581,7 +524,6 @@ local function make_move(st, m)
     local nval = (new_piece < 8) and PST_W[npt][to] or PST_B[npt][to]
     if new_piece < 8 then st.acc_w = st.acc_w + nval else st.acc_b = st.acc_b + nval end
 
-    -- castling rook
     if band(flags, F_CK) ~= 0 then
         local rf, rt
         if mover_white then rf, rt = 7, 5 else rf, rt = 63, 61 end
@@ -589,9 +531,9 @@ local function make_move(st, m)
         st.b[rf] = 0; st.b[rt] = rp
         st.z = bxor(st.z, ZOB.piece[rp][rf]); st.z = bxor(st.z, ZOB.piece[rp][rt])
         local rpt = band(rp, 7)
-        local rval = (rp < 8) and PST_W[rpt] or PST_B[rpt]
-        if rp < 8 then st.acc_w = st.acc_w - rval[rf] + rval[rt]
-        else st.acc_b = st.acc_b - rval[rf] + rval[rt] end
+        local rval_from = (rp < 8) and PST_W[rpt][rf] or PST_B[rpt][rf]
+        local rval_to = (rp < 8) and PST_W[rpt][rt] or PST_B[rpt][rt]
+        if rp < 8 then st.acc_w = st.acc_w - rval_from + rval_to else st.acc_b = st.acc_b - rval_from + rval_to end
     elseif band(flags, F_CQ) ~= 0 then
         local rf, rt
         if mover_white then rf, rt = 0, 3 else rf, rt = 56, 59 end
@@ -599,12 +541,11 @@ local function make_move(st, m)
         st.b[rf] = 0; st.b[rt] = rp
         st.z = bxor(st.z, ZOB.piece[rp][rf]); st.z = bxor(st.z, ZOB.piece[rp][rt])
         local rpt = band(rp, 7)
-        local rval = (rp < 8) and PST_W[rpt] or PST_B[rpt]
-        if rp < 8 then st.acc_w = st.acc_w - rval[rf] + rval[rt]
-        else st.acc_b = st.acc_b - rval[rf] + rval[rt] end
+        local rval_from = (rp < 8) and PST_W[rpt][rf] or PST_B[rpt][rf]
+        local rval_to = (rp < 8) and PST_W[rpt][rt] or PST_B[rpt][rt]
+        if rp < 8 then st.acc_w = st.acc_w - rval_from + rval_to else st.acc_b = st.acc_b - rval_from + rval_to end
     end
 
-    -- castling rights update
     local c = st.castling
     if piece == P_WK then c = band(c, bnot(3))
     elseif piece == P_BK then c = band(c, bnot(12)) end
@@ -618,7 +559,6 @@ local function make_move(st, m)
         st.castling = c
     end
 
-    -- ep update
     local new_ep = -1
     if pt == 1 and abs(rshift(to, 3) - rshift(from, 3)) == 2 then
         new_ep = (rshift(from, 3) + (mover_white and 1 or -1)) * 8 + band(from, 7)
@@ -629,15 +569,12 @@ local function make_move(st, m)
         st.ep = new_ep
     end
 
-    -- king pos
     if piece == P_WK then st.king_sq.w = to
     elseif piece == P_BK then st.king_sq.b = to end
 
-    -- side toggle + zobrist
     st.white = not st.white
     st.z = bxor(st.z, ZOB.side)
 
-    -- halfmove
     if pt == 1 or captured ~= 0 then st.halfmove = 0 else st.halfmove = st.halfmove + 1 end
 end
 
@@ -651,9 +588,7 @@ local function unmake_move(st)
     st.white = not st.white
 
     local moved_piece = st.b[to]
-    if promo ~= 0 then
-        moved_piece = st.white and P_WP or P_BP
-    end
+    if promo ~= 0 then moved_piece = st.white and P_WP or P_BP end
     st.b[from] = moved_piece
     st.b[to] = 0
 
@@ -686,7 +621,6 @@ end
 -- =========================================================
 local function eval(st)
     local score = st.acc_w - st.acc_b
-    -- bishop pair
     local wb, bb = 0, 0
     for sq = 0, 63 do
         local p = st.b[sq]
@@ -695,9 +629,7 @@ local function eval(st)
     end
     if wb >= 2 then score = score + 25 end
     if bb >= 2 then score = score - 25 end
-    -- side-to-move
     if not st.white then score = -score end
-    -- creative bias (post-flip, symmetric)
     local bias = current_profile().bias.creative
     if bias ~= 0 then
         local h = 0
@@ -1230,7 +1162,6 @@ local function scan_board_pieces()
 
     STATE.vis_cache = {}
 
-    -- build sig
     local sig = 0
     local count = 0
     for idx = 0, 63 do
@@ -1456,37 +1387,66 @@ local function update_turn_flags()
 end
 
 -- =========================================================
--- 13 RENDER (arrow pool in board-local space)
+-- 13 RENDER (ScreenGui overlay + pool, no layout interference)
 -- =========================================================
+local function get_board_screen(board)
+    local cur = board
+    while cur and cur ~= game do
+        if cur:IsA("ScreenGui") then return cur end
+        cur = cur.Parent
+    end
+    return nil
+end
+
+local function sync_layer_rect(layer, board)
+    if not layer or not board then return end
+    local bap = board.AbsolutePosition
+    local bas = board.AbsoluteSize
+    layer.Position = UDim2.fromOffset(bap.X, bap.Y)
+    layer.Size = UDim2.fromOffset(bas.X, bas.Y)
+end
+
 local function ensure_arrow_layer()
     local board = get_board()
     if not board then return nil end
+    local screen = get_board_screen(board)
+    if not screen then return nil end
+
+    local old_in_board = board:FindFirstChild("Von16ArrowLayer")
+    if old_in_board then old_in_board:Destroy() end
+
     local layer = STATE.arrow_layer
-    if layer and layer.Parent and layer.Parent == board then return layer end
-    layer = board:FindFirstChild("Von16ArrowLayer")
-    if not layer then
-        layer = Instance.new("Frame")
-        layer.Name = "Von16ArrowLayer"
-        layer.Size = UDim2.fromScale(1, 1)
-        layer.Position = UDim2.fromScale(0, 0)
-        layer.BackgroundTransparency = 1
-        layer.BorderSizePixel = 0
-        layer.ZIndex = 5000
-        layer.ClipsDescendants = false
-        layer.Active = false
-        layer.Parent = board
+    if layer and layer.Parent == screen then
+        sync_layer_rect(layer, board)
+        return layer
     end
+
+    local existing = screen:FindFirstChild("Von16ArrowLayer")
+    if existing then existing:Destroy() end
+
+    layer = Instance.new("Frame")
+    layer.Name = "Von16ArrowLayer"
+    layer.BackgroundTransparency = 1
+    layer.BorderSizePixel = 0
+    layer.ClipsDescendants = false
+    layer.Active = false
+    layer.Selectable = false
+    layer.ZIndex = 50000
+    layer.Parent = screen
     STATE.arrow_layer = layer
     STATE.arrow_pool = {}
     STATE.arrow_pool_used = 0
+    sync_layer_rect(layer, board)
     return layer
 end
+
+local POOL_SIZE = 48
 
 local function ensure_arrow_pool()
     local layer = ensure_arrow_layer()
     if not layer then return end
-    if #STATE.arrow_pool >= 24 then return end
-    for i = #STATE.arrow_pool + 1, 24 do
+    if #STATE.arrow_pool >= POOL_SIZE then return end
+    for i = #STATE.arrow_pool + 1, POOL_SIZE do
         local f = Instance.new("Frame")
         f.Name = "Arrow_" .. i
         f.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
@@ -1531,19 +1491,8 @@ local function sq_center_in_board(sq_name, board)
     if not sq or not sq:IsA("GuiObject") then return nil, nil end
     local ap = sq.AbsolutePosition
     local as = sq.AbsoluteSize
-    local sap = sq.AnchorPoint
-    local sq_tl_x = ap.X - as.X * sap.X
-    local sq_tl_y = ap.Y - as.Y * sap.Y
-    local cx_abs = sq_tl_x + as.X * 0.5
-    local cy_abs = sq_tl_y + as.Y * 0.5
-
     local bap = board.AbsolutePosition
-    local bas = board.AbsoluteSize
-    local banp = board.AnchorPoint
-    local b_tl_x = bap.X - bas.X * banp.X
-    local b_tl_y = bap.Y - bas.Y * banp.Y
-
-    return cx_abs - b_tl_x, cy_abs - b_tl_y
+    return (ap.X + as.X * 0.5) - bap.X, (ap.Y + as.Y * 0.5) - bap.Y
 end
 
 local function color_for_rank(rank, my_eval_white_pov, is_capture, my_side)
@@ -1587,10 +1536,27 @@ local function draw_arrow_at(fx, fy, tx, ty, color, thick, rank)
     draw_line_pooled(end_x, end_y, w2x, w2y, thick, color, z + 2, 0.05)
 end
 
+local function record_hint_history(results)
+    if not (results and results[1] and results[1].from_idx) then return end
+    local r = results[1]
+    local from_sq = IDX_TO_SQ[r.from_idx]
+    local to_sq = IDX_TO_SQ[r.to_idx]
+    local last = STATE.hint_history[1]
+    if not last or last.from ~= from_sq or last.to ~= to_sq then
+        table.insert(STATE.hint_history, 1, {
+            from = from_sq, to = to_sq, eval = r.score or 0,
+            ts = now_s(), ply = STATE.ply or 0,
+        })
+        while #STATE.hint_history > 20 do table.remove(STATE.hint_history) end
+        STATE.dirty.arr = true
+    end
+end
+
 local function show_arrows(results, record_history)
     if not CONFIG.show_hint then return end
     local board = get_board()
     if not board then return end
+    if not results or not results[1] then return end
 
     local sig = 0
     for i, r in ipairs(results) do
@@ -1598,10 +1564,19 @@ local function show_arrows(results, record_history)
             sig = (sig * 31 + r.from_idx * 7 + r.to_idx * 13 + i * 17) % 2147483647
         end
     end
-    if sig == STATE.last_arrow_sig and not record_history then return end
-    STATE.last_arrow_sig = sig
+    if sig == 0 then return end
+
     STATE.hint_sig = STATE.board_sig
 
+    if sig == STATE.last_arrow_sig then
+        if record_history then record_hint_history(results) end
+        return
+    end
+    STATE.last_arrow_sig = sig
+
+    local layer = ensure_arrow_layer()
+    if not layer then return end
+    sync_layer_rect(layer, board)
     ensure_arrow_pool()
     reset_pool()
 
@@ -1623,30 +1598,17 @@ local function show_arrows(results, record_history)
         end
     end
 
-    if record_history and results[1] and results[1].from_idx then
-        local r = results[1]
-        local from_sq = IDX_TO_SQ[r.from_idx]
-        local to_sq = IDX_TO_SQ[r.to_idx]
-        local last = STATE.hint_history[1]
-        if not last or last.from ~= from_sq or last.to ~= to_sq then
-            table.insert(STATE.hint_history, 1, {
-                from = from_sq, to = to_sq, eval = r.score or 0,
-                ts = now_s(), ply = STATE.ply or 0,
-            })
-            while #STATE.hint_history > 20 do table.remove(STATE.hint_history) end
-            STATE.dirty.arr = true
-        end
-    end
+    if record_history then record_hint_history(results) end
 end
 
 local function clear_hint()
     reset_pool()
-    STATE.hint_sig = ""
-    STATE.last_arrow_sig = ""
+    STATE.hint_sig = 0
+    STATE.last_arrow_sig = -1
 end
 
 -- =========================================================
--- 14 HOOK (chain-safe, capture-only)
+-- 14 HOOK
 -- =========================================================
 local function setup_hook()
     local cb = RS:FindFirstChild("ChessBattle")
@@ -2090,10 +2052,10 @@ local function build_ui()
             STATE.ui.ovr_phase = add_label(sf, 6, "Phase: ? · Castling: —", Color3.fromRGB(160, 180, 210), 24, true)
             add_toggle(sf, 10, "Auto Play", CONFIG.auto_play, function(v)
                 CONFIG.auto_play = v
-                if v then STATE.cooldown_until = 0; STATE.waiting_reflect = false; STATE.hint_sig = ""; STATE.last_arrow_sig = "" end
+                if v then STATE.cooldown_until = 0; STATE.waiting_reflect = false; STATE.hint_sig = 0; STATE.last_arrow_sig = -1 end
             end)
             add_btn(sf, 11, "Scan + Analyze Now", Color3.fromRGB(80, 130, 220), function()
-                STATE.cooldown_until = 0; STATE.waiting_reflect = false; STATE.hint_sig = ""; STATE.last_arrow_sig = ""
+                STATE.cooldown_until = 0; STATE.waiting_reflect = false; STATE.hint_sig = 0; STATE.last_arrow_sig = -1
                 task.spawn(function() compute_and_act(CONFIG.auto_play) end)
             end)
             add_toggle(sf, 12, "Show Hints", CONFIG.show_hint, function(v)
@@ -2116,7 +2078,7 @@ local function build_ui()
                 CONFIG.show_hint = v
                 if not v then clear_hint() end
             end)
-            add_slider(sf, 2, "Thickness", 3, 15, CONFIG.arrow_thickness, true, function(v) CONFIG.arrow_thickness = v; STATE.last_arrow_sig = "" end)
+            add_slider(sf, 2, "Thickness", 3, 15, CONFIG.arrow_thickness, true, function(v) CONFIG.arrow_thickness = v; STATE.last_arrow_sig = -1 end)
             add_btn(sf, 3, "Clear Arrows", Color3.fromRGB(140, 100, 100), function() clear_hint() end)
             STATE.ui.arr_hist = add_label(sf, 4, "History: —", Color3.fromRGB(180, 210, 255), 100, true)
         elseif tab_id == "GM" then
@@ -2313,7 +2275,7 @@ local function compute_and_act(auto_send)
 end
 
 -- =========================================================
--- UI UPDATE (dirty-flag, throttled)
+-- UI UPDATE
 -- =========================================================
 local function update_ui_tab(tab_id)
     local ui = STATE.ui
@@ -2429,7 +2391,6 @@ local conn = RunService.Heartbeat:Connect(function(dt)
     turn_acc = turn_acc + dt
     if turn_acc >= 0.2 then
         turn_acc = 0
-        -- turn detect only updates STATE, main auto-play triggers below
     end
 
     ui_acc = ui_acc + dt
@@ -2480,7 +2441,6 @@ local function unload()
     clear_hint()
     if STATE.ui.gui then pcall(function() STATE.ui.gui:Destroy() end) end
     if STATE.arrow_layer then pcall(function() STATE.arrow_layer:Destroy() end) end
-    -- restore namecall if we hooked
     if STATE.orig_namecall and type(hookmetamethod) == "function" then
         pcall(function() hookmetamethod(game, "__namecall", STATE.orig_namecall) end)
     end
@@ -2508,7 +2468,7 @@ _G.v16_diag = function()
         "ep:", STATE.ep_square and (STATE.ep_square[1] .. "," .. STATE.ep_square[2]) or "nil",
         "ply:", tostring(STATE.ply), "next_our_ply:", tostring(STATE.next_our_ply))
     print("[V16 DIAG] pieces:", STATE.pieces_found, "board_sig:", STATE.board_sig, "arrow_pool:", #STATE.arrow_pool,
-        "arrow_used:", STATE.arrow_pool_used)
+        "arrow_used:", STATE.arrow_pool_used, "hint_sig:", tostring(STATE.hint_sig), "last_arrow_sig:", tostring(STATE.last_arrow_sig))
 end
 _G.v16_set_ply = function(n)
     STATE.next_our_ply = n
