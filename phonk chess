@@ -1,5 +1,11 @@
 -- von_chess_v16.lua
--- V16: arrow coordinate fix, cloud-first engine flow, legal-result guard, search and UI optimizations
+-- standalone v16. coexists with v15. no shared state, no shared GUI names, no shared save file.
+-- load guard prevents double-load v16.
+-- unload: _G.v16_unload()
+-- api:    _G.v16_diag() _G.v16_fen() _G.v16_scan() _G.v16_analyze() _G.v16_move(from,to) _G.v16_set_ply(n)
+
+if _G.v16_loaded then return end
+_G.v16_loaded = true
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -8,23 +14,27 @@ local UIS = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
 local lp = Players.LocalPlayer
 
--- Stop the previous VON instance before creating new UI/Heartbeat workers.
-if type(_G.von_chess_unload) == "function" then
-    pcall(_G.von_chess_unload)
-end
+local bit32 = bit32
+local band, bor, bxor, lshift, rshift = bit32.band, bit32.bor, bit32.bxor, bit32.lshift, bit32.rshift
+local floor, abs, sqrt, atan2, deg, tanh = math.floor, math.abs, math.sqrt, math.atan2, math.deg, math.tanh
+local min, max, clamp = math.min, math.max, math.clamp
 
+local function now_s() return tick() end
+
+-- =========================================================
+-- 02 CONST + PROFILES
+-- =========================================================
 local SAVE_FILE = "von_chess_v16.json"
-local LEGACY_SAVE_FILE = "von_chess_v15.json"
 
 local CONFIG = {
     engine_enabled = true,
     cloud_enabled = true,
     local_fallback = true,
-    depth = 5,
-    time_ms = 900,
+    depth = 4,
+    time_ms = 600,
     multipv = 3,
-    quiescence_max = 5,
-    cloud_timeout_ms = 1100,
+    quiescence_max = 3,
+    cloud_timeout_ms = 2500,
     cloud_multipv = 3,
     auto_play = false,
     delay_between_moves = 0.6,
@@ -36,60 +46,84 @@ local CONFIG = {
     panel_visible = true,
 }
 
+local PROFILES = {
+    universal  = { name="Universal GM",      style="Balanced",     personality="Adaptive",      bias={creative=0}  },
+    positional = { name="Positional Master", style="Strategic",    personality="Patient",       bias={creative=0}  },
+    tactical   = { name="Tactical Genius",   style="Sharp",        personality="Aggressive",    bias={creative=0}  },
+    attacking  = { name="Attacking GM",      style="Aggressive",   personality="Fierce",        bias={creative=0}  },
+    defensive  = { name="Defensive Master",  style="Solid",        personality="Cautious",      bias={creative=0}  },
+    endgame    = { name="Endgame Virtuoso",  style="Technical",    personality="Methodical",    bias={creative=0}  },
+    creative   = { name="Creative Genius",   style="Dynamic",      personality="Unpredictable", bias={creative=14} },
+}
+local function current_profile() return PROFILES[CONFIG.profile] or PROFILES.universal end
+
+-- =========================================================
+-- 03 STATE
+-- =========================================================
 local STATE = {
     match_id = nil, ply = nil, next_our_ply = nil, my_side = "w",
-    board_map = {}, prev_board_map = {}, pieces_found = 0, board_sig = "",
-    hint_sig = "", sig_after_our_move = "",
-    last_sent_from = "", last_sent_to = "", last_sent_time = 0,
-    waiting_reflect = false,
-    engine_thinking = false,
-    last_eval = 0, last_win_prob = 50,
-    last_depth = 0, last_nodes = 0, last_nps = 0, last_engine_time = 0,
-    last_best = nil, last_multipv = {}, last_source = "none",
-    cloud_result = nil, cloud_result_sig = nil, cloud_pending_sig = nil, cloud_done_sig = nil,
-    last_cloud_applied_sig = "",
-    busy = false, cooldown_until = 0, status_text = "ready", turn_text_state = nil,
-    move_history = {}, eval_history = {}, phase = "opening", opening = nil,
-    fps = 0, scan_time_ms = 0,
-    ui = {}, hint_objects = {}, hint_history = {},
-    cloud_req_count = 0, cloud_hit_count = 0, cloud_fail_count = 0,
-    cloud_last_latency_ms = 0, cloud_rate_backoff_until = 0,
-    cloud_inflight = false, cloud_last_request_at = 0,
-    -- castling / ep tracking
-    castling = { wk = true, wq = true, bk = true, bq = true },
-    king_moved = { w = false, b = false },
-    rook_moved = { h1 = false, a1 = false, h8 = false, a8 = false },
+    ply_by_match = {}, last_match_sig = "",
+
+    board_array = {},      -- 0..63 encoded piece (0 empty, 1..6 white, 9..14 black)
+    board_map = {},        -- sq_name -> piece char (debug/compat)
+    board_sig = 0, prev_board_sig = 0, pieces_found = 0, scan_time_ms = 0,
+    rect_cache = nil, rect_cache_ts = 0, rect_cache_size = nil,
+    descendant_dirty = true, desc_conns = {},
+    vis_cache = {},        -- per-scan visible cache (reset each scan)
+
+    castling = { wk=true, wq=true, bk=true, bq=true },
     ep_square = nil,
-    last_match_sig = "",
+    king_moved = { w=false, b=false },
+    rook_moved = { h1=false, a1=false, h8=false, a8=false },
+
+    engine_thinking = false, busy = false, cooldown_until = 0,
+    status_text = "ready",
+    last_best = nil, last_eval = 0, last_win_prob = 50,
+    last_depth = 0, last_nodes = 0, last_nps = 0, last_engine_time = 0,
+    last_source = "none", last_multipv = {},
+    eval_history = {}, move_history = {}, phase = "opening",
+    last_match_ended = false,
+
+    cloud_result = nil, cloud_result_sig = nil, cloud_pending_sig = nil,
+    last_cloud_applied_sig = nil,
+    cloud_cache = {}, cloud_cache_order = {},
+    cloud_req_count = 0, cloud_hit_count = 0, cloud_fail_count = 0,
+    cloud_last_latency_ms = 0, cloud_rate_backoff_until = 0, cloud_consec_429 = 0,
+
+    last_sent_from = nil, last_sent_to = nil, last_sent_time = 0,
+    waiting_reflect = false, sig_after_our_move = "",
+    orig_namecall = nil,
+
+    ui = {},
+    dirty = { ovr=true, eng=true, arr=true, gm=true, his=true, sys=true },
+    fps = 0,
+    hint_history = {},
+
+    arrow_layer = nil,
+    arrow_pool = {},
+    arrow_pool_used = 0,
+    last_arrow_sig = "",
+    hint_sig = "",
+
+    last_scan_ts = 0, last_turn_ts = 0, last_ui_ts = 0,
+    last_match_end_ts = 0, last_cloud_apply_ts = 0,
+    turn_label_cache = nil,
 }
 
--- *** EXPOSE _G DI AWAL biar gak nil kalau script error di tengah ***
-_G.von_chess_state = STATE
-_G.von_chess_config = CONFIG
+_G.v16_state = STATE
+_G.v16_config = CONFIG
 
 -- =========================================================
--- SAVE / LOAD
+-- 04 IO
 -- =========================================================
 local function load_config()
-    if not readfile or not isfile then return end
-    local source_file = SAVE_FILE
-    local ok, exists = pcall(isfile, source_file)
-    if not ok or not exists then
-        local legacy_ok, legacy_exists = pcall(isfile, LEGACY_SAVE_FILE)
-        if not legacy_ok or not legacy_exists then return end
-        source_file = LEGACY_SAVE_FILE
-    end
-    local ok2, data = pcall(readfile, source_file)
+    if type(readfile) ~= "function" or type(isfile) ~= "function" then return end
+    local ok, exists = pcall(isfile, SAVE_FILE)
+    if not ok or not exists then return end
+    local ok2, data = pcall(readfile, SAVE_FILE)
     if not ok2 or type(data) ~= "string" or data == "" then return end
     local ok3, decoded = pcall(function() return HttpService:JSONDecode(data) end)
     if not ok3 or type(decoded) ~= "table" then return end
-    if source_file == LEGACY_SAVE_FILE then
-        -- Upgrade untouched V15 defaults while retaining user-customized values.
-        if decoded.depth == 4 then decoded.depth = 5 end
-        if decoded.time_ms == 500 then decoded.time_ms = 900 end
-        if decoded.quiescence_max == 2 then decoded.quiescence_max = 5 end
-        if decoded.cloud_timeout_ms == 2500 then decoded.cloud_timeout_ms = 1100 end
-    end
     for k, v in pairs(decoded) do
         if CONFIG[k] ~= nil and type(v) == type(CONFIG[k]) then
             CONFIG[k] = v
@@ -98,17 +132,20 @@ local function load_config()
         end
     end
 end
-
 local function save_config()
-    if not writefile then return end
+    if type(writefile) ~= "function" then return end
     local ok, encoded = pcall(function() return HttpService:JSONEncode(CONFIG) end)
     if ok then pcall(writefile, SAVE_FILE, encoded) end
 end
-
 pcall(load_config)
 
-local function now_s() return tick() end
-local function set_status(txt) STATE.status_text = txt end
+local function set_status(txt)
+    if STATE.status_text ~= txt then
+        STATE.status_text = txt
+        STATE.dirty.ovr = true
+        STATE.dirty.sys = true
+    end
+end
 local function safe_get(obj, prop, default)
     local ok, val = pcall(function() return obj[prop] end)
     if ok and val ~= nil then return val end
@@ -116,39 +153,990 @@ local function safe_get(obj, prop, default)
 end
 
 -- =========================================================
--- HOOK FIRESERVER
+-- 05 BOARD MODEL (flat 0-based, 0..63)
 -- =========================================================
-local cb_remote = RS:FindFirstChild("ChessBattle")
-if cb_remote and hookmetamethod then
-    local old_namecall
-    old_namecall = hookmetamethod(game, "__namecall", function(self, ...)
-        local method = getnamecallmethod()
-        if self == cb_remote and method == "FireServer" then
-            local a1, a2, a3, a4, a5 = ...
-            if a1 == "move" then
-                if type(a2) == "number" then STATE.match_id = a2 end
-                if type(a3) == "number" then
-                    STATE.ply = a3
-                    STATE.next_our_ply = a3 + 2
+-- idx = y*8 + x, x=0..7 file a..h, y=0..7 rank 1..8. a1=0, h8=63.
+-- white 1..6, black 9..14. piece & 7 = type, piece >= 8 = black.
+
+local P_WP, P_WN, P_WB, P_WR, P_WQ, P_WK = 1, 2, 3, 4, 5, 6
+local P_BP, P_BN, P_BB, P_BR, P_BQ, P_BK = 9, 10, 11, 12, 13, 14
+
+local FILES = {"a","b","c","d","e","f","g","h"}
+local IDX_TO_SQ, SQ_TO_IDX = {}, {}
+for y = 0, 7 do
+    for x = 0, 7 do
+        local idx = y*8 + x
+        local sq = FILES[x+1] .. tostring(y+1)
+        IDX_TO_SQ[idx] = sq
+        SQ_TO_IDX[sq] = idx
+    end
+end
+
+local PIECE_NAME_TO_CODE = {
+    wp=P_WP, wn=P_WN, wb=P_WB, wr=P_WR, wq=P_WQ, wk=P_WK,
+    bp=P_BP, bn=P_BN, bb=P_BB, br=P_BR, bq=P_BQ, bk=P_BK,
+}
+local CODE_TO_CHAR = {
+    [P_WP]="P", [P_WN]="N", [P_WB]="B", [P_WR]="R", [P_WQ]="Q", [P_WK]="K",
+    [P_BP]="p", [P_BN]="n", [P_BB]="b", [P_BR]="r", [P_BQ]="q", [P_BK]="k",
+}
+
+-- =========================================================
+-- 06 ATTACK TABLES (precomputed once)
+-- =========================================================
+local KNIGHT_ATT, KING_ATT, PAWN_ATT_W, PAWN_ATT_B, RAYS = {}, {}, {}, {}, {}
+local RAY_DIRS = {{0,1},{0,-1},{1,0},{-1,0},{1,1},{-1,1},{1,-1},{-1,-1}}
+local KNIGHT_OFFS = {{1,2},{2,1},{-1,2},{-2,1},{1,-2},{2,-1},{-1,-2},{-2,-1}}
+
+for idx = 0, 63 do
+    local x, y = band(idx, 7), rshift(idx, 3)
+    KNIGHT_ATT[idx] = {}
+    for _, o in ipairs(KNIGHT_OFFS) do
+        local nx, ny = x + o[1], y + o[2]
+        if nx >= 0 and nx < 8 and ny >= 0 and ny < 8 then
+            KNIGHT_ATT[idx][#KNIGHT_ATT[idx] + 1] = ny*8 + nx
+        end
+    end
+    KING_ATT[idx] = {}
+    for dx = -1, 1 do for dy = -1, 1 do
+        if dx ~= 0 or dy ~= 0 then
+            local nx, ny = x + dx, y + dy
+            if nx >= 0 and nx < 8 and ny >= 0 and ny < 8 then
+                KING_ATT[idx][#KING_ATT[idx] + 1] = ny*8 + nx
+            end
+        end
+    end end
+    PAWN_ATT_W[idx] = {}
+    for _, dx in ipairs({-1, 1}) do
+        local nx, ny = x + dx, y + 1
+        if nx >= 0 and nx < 8 and ny < 8 then
+            PAWN_ATT_W[idx][#PAWN_ATT_W[idx] + 1] = ny*8 + nx
+        end
+    end
+    PAWN_ATT_B[idx] = {}
+    for _, dx in ipairs({-1, 1}) do
+        local nx, ny = x + dx, y - 1
+        if nx >= 0 and nx < 8 and ny >= 0 then
+            PAWN_ATT_B[idx][#PAWN_ATT_B[idx] + 1] = ny*8 + nx
+        end
+    end
+    RAYS[idx] = {}
+    for d = 1, 8 do
+        RAYS[idx][d] = {}
+        local dx, dy = RAY_DIRS[d][1], RAY_DIRS[d][2]
+        local nx, ny = x + dx, y + dy
+        while nx >= 0 and nx < 8 and ny >= 0 and ny < 8 do
+            RAYS[idx][d][#RAYS[idx][d] + 1] = ny*8 + nx
+            nx = nx + dx; ny = ny + dy
+        end
+    end
+end
+
+-- =========================================================
+-- ZOBRIST (32-bit single)
+-- =========================================================
+local function rand32() return math.random(0, 2147483647) end
+
+local ZOB = { piece = {}, side = rand32(), castle = {}, ep = {} }
+for pt = 1, 14 do
+    if pt == 7 or pt == 8 then ZOB.piece[pt] = nil
+    else
+        ZOB.piece[pt] = {}
+        for s = 0, 63 do ZOB.piece[pt][s] = rand32() end
+    end
+end
+for i = 0, 15 do ZOB.castle[i] = rand32() end
+for i = 0, 63 do ZOB.ep[i] = rand32() end
+
+-- =========================================================
+-- EVAL tables (incremental acc via PST_W / PST_B)
+-- =========================================================
+local PVAL = {0, 100, 320, 330, 500, 900, 20000}
+local PST_SRC = {
+    [1] = {
+        {0,0,0,0,0,0,0,0},
+        {50,50,50,50,50,50,50,50},
+        {10,10,20,30,30,20,10,10},
+        {5,5,10,25,25,10,5,5},
+        {0,0,0,20,20,0,0,0},
+        {5,-5,-10,0,0,-10,-5,5},
+        {5,10,10,-20,-20,10,10,5},
+        {0,0,0,0,0,0,0,0},
+    },
+    [2] = {
+        {-50,-40,-30,-30,-30,-30,-40,-50},
+        {-40,-20,0,0,0,0,-20,-40},
+        {-30,0,10,15,15,10,0,-30},
+        {-30,5,15,20,20,15,5,-30},
+        {-30,0,15,20,20,15,0,-30},
+        {-30,5,10,15,15,10,5,-30},
+        {-40,-20,0,5,5,0,-20,-40},
+        {-50,-40,-30,-30,-30,-30,-40,-50},
+    },
+    [3] = {
+        {-20,-10,-10,-10,-10,-10,-10,-20},
+        {-10,0,0,0,0,0,0,-10},
+        {-10,0,5,10,10,5,0,-10},
+        {-10,5,5,10,10,5,5,-10},
+        {-10,0,10,10,10,10,0,-10},
+        {-10,10,10,10,10,10,10,-10},
+        {-10,5,0,0,0,0,5,-10},
+        {-20,-10,-10,-10,-10,-10,-10,-20},
+    },
+    [4] = {
+        {0,0,0,0,0,0,0,0},
+        {5,10,10,10,10,10,10,5},
+        {-5,0,0,0,0,0,0,-5},
+        {-5,0,0,0,0,0,0,-5},
+        {-5,0,0,0,0,0,0,-5},
+        {-5,0,0,0,0,0,0,-5},
+        {-5,0,0,0,0,0,0,-5},
+        {0,0,0,5,5,0,0,0},
+    },
+    [5] = {
+        {-20,-10,-10,-5,-5,-10,-10,-20},
+        {-10,0,0,0,0,0,0,-10},
+        {-10,0,5,5,5,5,0,-10},
+        {-5,0,5,5,5,5,0,-5},
+        {0,0,5,5,5,5,0,-5},
+        {-10,5,5,5,5,5,0,-10},
+        {-10,0,5,0,0,0,0,-10},
+        {-20,-10,-10,-5,-5,-10,-10,-20},
+    },
+    [6] = {
+        {-30,-40,-40,-50,-50,-40,-40,-30},
+        {-30,-40,-40,-50,-50,-40,-40,-30},
+        {-30,-40,-40,-50,-50,-40,-40,-30},
+        {-30,-40,-40,-50,-50,-40,-40,-30},
+        {-20,-30,-30,-40,-40,-30,-30,-20},
+        {-10,-20,-20,-20,-20,-20,-20,-10},
+        {20,20,0,0,0,0,20,20},
+        {20,30,10,0,0,10,30,20},
+    },
+}
+local PST_W, PST_B = {}, {}
+for pt = 1, 6 do
+    PST_W[pt] = {}
+    PST_B[pt] = {}
+    for sq = 0, 63 do
+        local x, y = band(sq, 7), rshift(sq, 3)
+        local row_w = 7 - y
+        local row_b = y
+        PST_W[pt][sq] = PVAL[pt] + PST_SRC[pt][row_w + 1][x + 1]
+        PST_B[pt][sq] = PVAL[pt] + PST_SRC[pt][row_b + 1][x + 1]
+    end
+end
+
+-- =========================================================
+-- 07 MOVE PACK (19 bits)
+-- bits 0-5 from, 6-11 to, 12-14 promo (0 none, 1 N, 2 B, 3 R, 4 Q), 15 cap, 16 ep, 17 castle_k, 18 castle_q
+-- =========================================================
+local function pack_move(from, to, promo, flags)
+    return bor(bor(bor(from, lshift(to, 6)), lshift(promo, 12)), lshift(flags, 15))
+end
+local function m_from(m) return band(m, 0x3F) end
+local function m_to(m) return band(rshift(m, 6), 0x3F) end
+local function m_promo(m) return band(rshift(m, 12), 0x7) end
+local function m_flags(m) return band(rshift(m, 15), 0x1F) end
+local F_CAP, F_EP, F_CK, F_CQ = 1, 2, 4, 8
+
+-- =========================================================
+-- CHESS STATE
+-- =========================================================
+local function new_state()
+    return {
+        b = {}, white = true, castling = 15, ep = -1, halfmove = 0,
+        z = 0, acc_w = 0, acc_b = 0,
+        king_sq = { w = 4, b = 60 },
+    }
+end
+
+local function attacked(st, sq, by_white)
+    local b = st.b
+    if by_white then
+        for _, s in ipairs(PAWN_ATT_B[sq]) do if b[s] == P_WP then return true end end
+    else
+        for _, s in ipairs(PAWN_ATT_W[sq]) do if b[s] == P_BP then return true end end
+    end
+    local kn = by_white and P_WN or P_BN
+    for _, s in ipairs(KNIGHT_ATT[sq]) do if b[s] == kn then return true end end
+    local kg = by_white and P_WK or P_BK
+    for _, s in ipairs(KING_ATT[sq]) do if b[s] == kg then return true end end
+    local rk = by_white and P_WR or P_BR
+    local bs = by_white and P_WB or P_BB
+    local qn = by_white and P_WQ or P_BQ
+    for d = 1, 8 do
+        local ray = RAYS[sq][d]
+        for i = 1, #ray do
+            local s = ray[i]
+            local p = b[s]
+            if p ~= 0 then
+                if d <= 4 then
+                    if p == rk or p == qn then return true end
+                else
+                    if p == bs or p == qn then return true end
+                end
+                break
+            end
+        end
+    end
+    return false
+end
+
+local function in_check(st)
+    local ksq = st.white and st.king_sq.w or st.king_sq.b
+    return attacked(st, ksq, not st.white)
+end
+
+-- =========================================================
+-- 08 MOVE GEN
+-- =========================================================
+local function gen_pseudo(st, out, caps_only)
+    local b = st.b
+    local white = st.white
+    local n = 0
+    local promo_rank_w, promo_rank_b = 7, 0
+    local start_w, start_b = 1, 6
+    for sq = 0, 63 do
+        local p = b[sq]
+        if p ~= 0 then
+            local is_w = p < 8
+            if is_w == white then
+                local pt = band(p, 7)
+                local x, y = band(sq, 7), rshift(sq, 3)
+                if pt == 1 then
+                    local dir = white and 1 or -1
+                    local start = white and start_w or start_b
+                    local promo_rank = white and promo_rank_w or promo_rank_b
+                    local ny = y + dir
+                    if ny >= 0 and ny < 8 then
+                        local to = ny*8 + x
+                        if b[to] == 0 then
+                            if not caps_only then
+                                if ny == promo_rank then
+                                    n=n+1; out[n]=pack_move(sq,to,4,0)
+                                    n=n+1; out[n]=pack_move(sq,to,3,0)
+                                    n=n+1; out[n]=pack_move(sq,to,2,0)
+                                    n=n+1; out[n]=pack_move(sq,to,1,0)
+                                else
+                                    n=n+1; out[n]=pack_move(sq,to,0,0)
+                                    local ny2 = y + dir*2
+                                    if y == start and b[ny2*8 + x] == 0 then
+                                        n=n+1; out[n]=pack_move(sq, ny2*8 + x, 0, 0)
+                                    end
+                                end
+                            elseif ny == promo_rank then
+                                n=n+1; out[n]=pack_move(sq,to,4,0)
+                            end
+                        end
+                    end
+                    for _, dx in ipairs({-1, 1}) do
+                        local nx = x + dx
+                        if nx >= 0 and nx < 8 then
+                            local ny2 = y + dir
+                            if ny2 >= 0 and ny2 < 8 then
+                                local to = ny2*8 + nx
+                                local tp = b[to]
+                                if tp ~= 0 and (tp < 8) ~= white then
+                                    if ny2 == promo_rank then
+                                        n=n+1; out[n]=pack_move(sq,to,4,F_CAP)
+                                        if not caps_only then
+                                            n=n+1; out[n]=pack_move(sq,to,3,F_CAP)
+                                            n=n+1; out[n]=pack_move(sq,to,2,F_CAP)
+                                            n=n+1; out[n]=pack_move(sq,to,1,F_CAP)
+                                        end
+                                    else
+                                        n=n+1; out[n]=pack_move(sq,to,0,F_CAP)
+                                    end
+                                elseif to == st.ep then
+                                    n=n+1; out[n]=pack_move(sq,to,0,bor(F_CAP, F_EP))
+                                end
+                            end
+                        end
+                    end
+                elseif pt == 2 then
+                    for _, to in ipairs(KNIGHT_ATT[sq]) do
+                        local tp = b[to]
+                        if tp == 0 then
+                            if not caps_only then n=n+1; out[n]=pack_move(sq,to,0,0) end
+                        elseif (tp < 8) ~= white then
+                            n=n+1; out[n]=pack_move(sq,to,0,F_CAP)
+                        end
+                    end
+                elseif pt == 6 then
+                    for _, to in ipairs(KING_ATT[sq]) do
+                        local tp = b[to]
+                        if tp == 0 then
+                            if not caps_only then n=n+1; out[n]=pack_move(sq,to,0,0) end
+                        elseif (tp < 8) ~= white then
+                            n=n+1; out[n]=pack_move(sq,to,0,F_CAP)
+                        end
+                    end
+                    if not caps_only then
+                        if white and sq == 4 then
+                            if band(st.castling, 1) ~= 0 and b[5] == 0 and b[6] == 0 and b[7] == P_WR
+                               and not attacked(st, 4, false) and not attacked(st, 5, false) and not attacked(st, 6, false) then
+                                n=n+1; out[n]=pack_move(sq, 6, 0, F_CK)
+                            end
+                            if band(st.castling, 2) ~= 0 and b[1] == 0 and b[2] == 0 and b[3] == 0 and b[0] == P_WR
+                               and not attacked(st, 4, false) and not attacked(st, 3, false) and not attacked(st, 2, false) then
+                                n=n+1; out[n]=pack_move(sq, 2, 0, F_CQ)
+                            end
+                        elseif (not white) and sq == 60 then
+                            if band(st.castling, 4) ~= 0 and b[61] == 0 and b[62] == 0 and b[63] == P_BR
+                               and not attacked(st, 60, true) and not attacked(st, 61, true) and not attacked(st, 62, true) then
+                                n=n+1; out[n]=pack_move(sq, 62, 0, F_CK)
+                            end
+                            if band(st.castling, 8) ~= 0 and b[57] == 0 and b[58] == 0 and b[59] == 0 and b[56] == P_BR
+                               and not attacked(st, 60, true) and not attacked(st, 59, true) and not attacked(st, 58, true) then
+                                n=n+1; out[n]=pack_move(sq, 58, 0, F_CQ)
+                            end
+                        end
+                    end
+                else
+                    local d0, d1
+                    if pt == 3 then d0, d1 = 5, 8
+                    elseif pt == 4 then d0, d1 = 1, 4
+                    else d0, d1 = 1, 8 end
+                    for d = d0, d1 do
+                        local ray = RAYS[sq][d]
+                        for i = 1, #ray do
+                            local to = ray[i]
+                            local tp = b[to]
+                            if tp == 0 then
+                                if not caps_only then n=n+1; out[n]=pack_move(sq,to,0,0) end
+                            else
+                                if (tp < 8) ~= white then
+                                    n=n+1; out[n]=pack_move(sq,to,0,F_CAP)
+                                end
+                                break
+                            end
+                        end
+                    end
                 end
             end
-            return old_namecall(self, a1, a2, a3, a4, a5)
         end
-        return old_namecall(self, ...)
-    end)
+    end
+    return n
 end
 
 -- =========================================================
--- BOARD ACCESS
+-- 09 MAKE / UNMAKE (incremental)
 -- =========================================================
-local FILES = {"a","b","c","d","e","f","g","h"}
-local ALL_SQ = {}
-for _, f in ipairs(FILES) do
-    for r = 1, 8 do ALL_SQ[#ALL_SQ + 1] = f .. tostring(r) end
-end
-local COLOR_MAP = { w = true, b = false }
-local TYPE_MAP = { p = "P", n = "N", b = "B", r = "R", q = "Q", k = "K" }
+local undo_len = 0
+local u_move, u_captured, u_cap_sq, u_castle, u_ep, u_halfmove, u_z, u_aw, u_ab, u_kw, u_kb = {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
 
+local function make_move(st, m)
+    local from = band(m, 0x3F)
+    local to = band(rshift(m, 6), 0x3F)
+    local promo = band(rshift(m, 12), 0x7)
+    local flags = band(rshift(m, 15), 0x1F)
+
+    local piece = st.b[from]
+    local captured = st.b[to]
+    local cap_sq = to
+    if band(flags, F_EP) ~= 0 then
+        local eps = st.white and (to - 8) or (to + 8)
+        captured = st.b[eps]
+        cap_sq = eps
+        st.b[eps] = 0
+    end
+
+    undo_len = undo_len + 1
+    u_move[undo_len] = m
+    u_captured[undo_len] = captured
+    u_cap_sq[undo_len] = cap_sq
+    u_castle[undo_len] = st.castling
+    u_ep[undo_len] = st.ep
+    u_halfmove[undo_len] = st.halfmove
+    u_z[undo_len] = st.z
+    u_aw[undo_len] = st.acc_w
+    u_ab[undo_len] = st.acc_b
+    u_kw[undo_len] = st.king_sq.w
+    u_kb[undo_len] = st.king_sq.b
+
+    local mover_white = st.white
+
+    -- zobrist: remove piece from from
+    st.z = bxor(st.z, ZOB.piece[piece][from])
+    -- acc: remove piece from from
+    local pt = band(piece, 7)
+    local val_from = (piece < 8) and PST_W[pt][from] or PST_B[pt][from]
+    if piece < 8 then st.acc_w = st.acc_w - val_from else st.acc_b = st.acc_b - val_from end
+
+    -- remove captured (regular or ep)
+    if captured ~= 0 then
+        st.z = bxor(st.z, ZOB.piece[captured][cap_sq])
+        local cpt = band(captured, 7)
+        local cval = (captured < 8) and PST_W[cpt][cap_sq] or PST_B[cpt][cap_sq]
+        if captured < 8 then st.acc_w = st.acc_w - cval else st.acc_b = st.acc_b - cval end
+    end
+
+    -- place moved piece (or promo)
+    local new_piece = promo ~= 0 and (mover_white and promo or (promo + 8)) or piece
+    st.b[from] = 0
+    st.b[to] = new_piece
+    st.z = bxor(st.z, ZOB.piece[new_piece][to])
+    local npt = band(new_piece, 7)
+    local nval = (new_piece < 8) and PST_W[npt][to] or PST_B[npt][to]
+    if new_piece < 8 then st.acc_w = st.acc_w + nval else st.acc_b = st.acc_b + nval end
+
+    -- castling rook
+    if band(flags, F_CK) ~= 0 then
+        local rf, rt
+        if mover_white then rf, rt = 7, 5 else rf, rt = 63, 61 end
+        local rp = st.b[rf]
+        st.b[rf] = 0; st.b[rt] = rp
+        st.z = bxor(st.z, ZOB.piece[rp][rf]); st.z = bxor(st.z, ZOB.piece[rp][rt])
+        local rpt = band(rp, 7)
+        local rval = (rp < 8) and PST_W[rpt] or PST_B[rpt]
+        if rp < 8 then st.acc_w = st.acc_w - rval[rf] + rval[rt]
+        else st.acc_b = st.acc_b - rval[rf] + rval[rt] end
+    elseif band(flags, F_CQ) ~= 0 then
+        local rf, rt
+        if mover_white then rf, rt = 0, 3 else rf, rt = 56, 59 end
+        local rp = st.b[rf]
+        st.b[rf] = 0; st.b[rt] = rp
+        st.z = bxor(st.z, ZOB.piece[rp][rf]); st.z = bxor(st.z, ZOB.piece[rp][rt])
+        local rpt = band(rp, 7)
+        local rval = (rp < 8) and PST_W[rpt] or PST_B[rpt]
+        if rp < 8 then st.acc_w = st.acc_w - rval[rf] + rval[rt]
+        else st.acc_b = st.acc_b - rval[rf] + rval[rt] end
+    end
+
+    -- castling rights update
+    local c = st.castling
+    if piece == P_WK then c = band(c, bnot(3))
+    elseif piece == P_BK then c = band(c, bnot(12)) end
+    if from == 0 or cap_sq == 0 then c = band(c, bnot(2)) end
+    if from == 7 or cap_sq == 7 then c = band(c, bnot(1)) end
+    if from == 56 or cap_sq == 56 then c = band(c, bnot(8)) end
+    if from == 63 or cap_sq == 63 then c = band(c, bnot(4)) end
+    if c ~= st.castling then
+        st.z = bxor(st.z, ZOB.castle[st.castling])
+        st.z = bxor(st.z, ZOB.castle[c])
+        st.castling = c
+    end
+
+    -- ep update
+    local new_ep = -1
+    if pt == 1 and abs(rshift(to, 3) - rshift(from, 3)) == 2 then
+        new_ep = (rshift(from, 3) + (mover_white and 1 or -1)) * 8 + band(from, 7)
+    end
+    if new_ep ~= st.ep then
+        if st.ep >= 0 then st.z = bxor(st.z, ZOB.ep[st.ep]) end
+        if new_ep >= 0 then st.z = bxor(st.z, ZOB.ep[new_ep]) end
+        st.ep = new_ep
+    end
+
+    -- king pos
+    if piece == P_WK then st.king_sq.w = to
+    elseif piece == P_BK then st.king_sq.b = to end
+
+    -- side toggle + zobrist
+    st.white = not st.white
+    st.z = bxor(st.z, ZOB.side)
+
+    -- halfmove
+    if pt == 1 or captured ~= 0 then st.halfmove = 0 else st.halfmove = st.halfmove + 1 end
+end
+
+local function unmake_move(st)
+    local m = u_move[undo_len]
+    local from = band(m, 0x3F)
+    local to = band(rshift(m, 6), 0x3F)
+    local flags = band(rshift(m, 15), 0x1F)
+    local promo = band(rshift(m, 12), 0x7)
+
+    st.white = not st.white
+
+    local moved_piece = st.b[to]
+    if promo ~= 0 then
+        moved_piece = st.white and P_WP or P_BP
+    end
+    st.b[from] = moved_piece
+    st.b[to] = 0
+
+    if band(flags, F_CK) ~= 0 then
+        if st.white then st.b[7] = st.b[5]; st.b[5] = 0
+        else st.b[63] = st.b[61]; st.b[61] = 0 end
+    elseif band(flags, F_CQ) ~= 0 then
+        if st.white then st.b[0] = st.b[3]; st.b[3] = 0
+        else st.b[56] = st.b[59]; st.b[59] = 0 end
+    end
+
+    local captured = u_captured[undo_len]
+    local cap_sq = u_cap_sq[undo_len]
+    if captured ~= 0 then st.b[cap_sq] = captured end
+
+    st.castling = u_castle[undo_len]
+    st.ep = u_ep[undo_len]
+    st.halfmove = u_halfmove[undo_len]
+    st.z = u_z[undo_len]
+    st.acc_w = u_aw[undo_len]
+    st.acc_b = u_ab[undo_len]
+    st.king_sq.w = u_kw[undo_len]
+    st.king_sq.b = u_kb[undo_len]
+
+    undo_len = undo_len - 1
+end
+
+-- =========================================================
+-- EVAL
+-- =========================================================
+local function eval(st)
+    local score = st.acc_w - st.acc_b
+    -- bishop pair
+    local wb, bb = 0, 0
+    for sq = 0, 63 do
+        local p = st.b[sq]
+        if p == P_WB then wb = wb + 1
+        elseif p == P_BB then bb = bb + 1 end
+    end
+    if wb >= 2 then score = score + 25 end
+    if bb >= 2 then score = score - 25 end
+    -- side-to-move
+    if not st.white then score = -score end
+    -- creative bias (post-flip, symmetric)
+    local bias = current_profile().bias.creative
+    if bias ~= 0 then
+        local h = 0
+        for sq = 0, 63 do
+            local p = st.b[sq]
+            if p ~= 0 then h = (h * 31 + p + sq * 7) % 997 end
+        end
+        score = score + ((h % (bias * 2 + 1)) - bias)
+    end
+    return score
+end
+
+-- =========================================================
+-- 10 SEARCH
+-- =========================================================
+local MATE = 500000
+local INF = MATE * 2
+local TT_BITS = 12
+local TT_SIZE = lshift(1, TT_BITS)
+local TT_MASK = TT_SIZE - 1
+local TT = {}
+local KILLER = {}
+local HISTORY = {}
+
+local search_start = 0
+local search_deadline = 0
+local search_nodes = 0
+local search_timeout = false
+local search_abort = false
+local search_last_yield = 0
+local to_check = 0
+
+local function check_timeout()
+    search_nodes = search_nodes + 1
+    to_check = to_check + 1
+    if to_check >= 4096 then
+        to_check = 0
+        if search_abort then return true end
+        local now = now_s()
+        if now > search_deadline then search_timeout = true; return true end
+        if now - search_last_yield > 0.08 then
+            search_last_yield = now
+            task.wait()
+        end
+    end
+    return false
+end
+
+local function score_move(st, m, tt_move, ply)
+    if m == tt_move then return 1000000 end
+    local flags = band(rshift(m, 15), 0x1F)
+    if band(flags, F_CAP) ~= 0 then
+        local from = band(m, 0x3F)
+        local to = band(rshift(m, 6), 0x3F)
+        local attacker = band(st.b[from], 7)
+        local victim = band(st.b[to], 7)
+        if band(flags, F_EP) ~= 0 then victim = 1 end
+        return 100000 + victim * 100 - attacker
+    end
+    if band(flags, F_CK) ~= 0 or band(flags, F_CQ) ~= 0 then return 50000 end
+    if band(rshift(m, 12), 0x7) ~= 0 then return 90000 end
+    local k = KILLER[ply]
+    if k then
+        if m == k[1] then return 40000 end
+        if m == k[2] then return 39000 end
+    end
+    local from = band(m, 0x3F)
+    local to = band(rshift(m, 6), 0x3F)
+    local pt = band(st.b[from], 7)
+    local hist = HISTORY[pt]
+    return hist and hist[to] or 0
+end
+
+local function qsearch(st, alpha, beta, qply)
+    if check_timeout() then return 0 end
+    local stand = eval(st)
+    if stand >= beta then return beta end
+    if stand > alpha then alpha = stand end
+    if qply >= CONFIG.quiescence_max then return alpha end
+
+    local moves = {}
+    local n = gen_pseudo(st, moves, true)
+    if n == 0 then return alpha end
+
+    local scores = {}
+    for i = 1, n do
+        local m = moves[i]
+        local from = band(m, 0x3F)
+        local to = band(rshift(m, 6), 0x3F)
+        local flags = band(rshift(m, 15), 0x1F)
+        local victim = band(st.b[to], 7)
+        if band(flags, F_EP) ~= 0 then victim = 1 end
+        local attacker = band(st.b[from], 7)
+        local sc = victim * 100 - attacker
+        if band(rshift(m, 12), 0x7) ~= 0 then sc = sc + 900 end
+        scores[i] = sc
+    end
+
+    local mover_white = st.white
+    for i = 1, n do
+        local bi, bs = i, scores[i]
+        for j = i + 1, n do
+            if scores[j] > bs then bs = scores[j]; bi = j end
+        end
+        moves[i], moves[bi] = moves[bi], moves[i]
+        scores[i], scores[bi] = scores[bi], scores[i]
+
+        local m = moves[i]
+        local my_king = mover_white and st.king_sq.w or st.king_sq.b
+        make_move(st, m)
+        if not attacked(st, my_king, st.white) then
+            local captured = u_captured[undo_len]
+            local cap_val = captured ~= 0 and PVAL[band(captured, 7)] or 100
+            if stand + cap_val + 200 >= alpha then
+                local sc = -qsearch(st, -beta, -alpha, qply + 1)
+                if search_timeout or search_abort then unmake_move(st); return 0 end
+                if sc >= beta then unmake_move(st); return beta end
+                if sc > alpha then alpha = sc end
+            end
+        end
+        unmake_move(st)
+    end
+    return alpha
+end
+
+local function negamax(st, depth, alpha, beta, ply, is_null)
+    if check_timeout() then return 0 end
+    if ply > 0 and (st.halfmove >= 100 or st.z == 0) then return 0 end
+    if depth <= 0 then return qsearch(st, alpha, beta, 0) end
+
+    local tt_idx = band(st.z, TT_MASK)
+    local tt = TT[tt_idx]
+    local tt_move = 0
+    if tt and tt.z == st.z then
+        if tt.depth >= depth then
+            if tt.flag == 0 then return tt.score end
+            if tt.flag == 1 and tt.score <= alpha then return tt.score end
+            if tt.flag == 2 and tt.score >= beta then return tt.score end
+        end
+        tt_move = tt.move
+    end
+
+    local in_chk = in_check(st)
+
+    if not in_chk and depth >= 3 and not is_null and beta < MATE - 100 then
+        local old_white, old_ep, old_z = st.white, st.ep, st.z
+        st.white = not st.white
+        st.ep = -1
+        st.z = bxor(st.z, ZOB.side)
+        if old_ep >= 0 then st.z = bxor(st.z, ZOB.ep[old_ep]) end
+        local sc = -negamax(st, depth - 3, -beta, -beta + 1, ply + 1, true)
+        st.white = old_white
+        st.ep = old_ep
+        st.z = old_z
+        if search_timeout or search_abort then return 0 end
+        if sc >= beta then return beta end
+    end
+
+    local moves = {}
+    local n = gen_pseudo(st, moves, false)
+    local scores = {}
+    for i = 1, n do scores[i] = score_move(st, moves[i], tt_move, ply) end
+
+    local alpha_orig = alpha
+    local best_score = -INF
+    local best_move = 0
+    local legal_count = 0
+    local is_pv = (beta - alpha) > 1
+    local mover_white = st.white
+    local my_king = mover_white and st.king_sq.w or st.king_sq.b
+
+    for i = 1, n do
+        local bi, bs = i, scores[i]
+        for j = i + 1, n do
+            if scores[j] > bs then bs = scores[j]; bi = j end
+        end
+        moves[i], moves[bi] = moves[bi], moves[i]
+        scores[i], scores[bi] = scores[bi], scores[i]
+
+        local m = moves[i]
+        make_move(st, m)
+        if not attacked(st, my_king, st.white) then
+            legal_count = legal_count + 1
+            local sc
+            if (not is_pv) or legal_count == 1 then
+                sc = -negamax(st, depth - 1, -beta, -alpha, ply + 1, false)
+            else
+                sc = -negamax(st, depth - 1, -alpha - 1, -alpha, ply + 1, false)
+                if sc > alpha and sc < beta then
+                    sc = -negamax(st, depth - 1, -beta, -alpha, ply + 1, false)
+                end
+            end
+            unmake_move(st)
+            if search_timeout or search_abort then return 0 end
+
+            if sc > best_score then best_score = sc; best_move = m end
+            if sc > alpha then alpha = sc end
+            if alpha >= beta then
+                local flags = band(rshift(m, 15), 0x1F)
+                if band(flags, F_CAP) == 0 and band(flags, F_CK) == 0 and band(flags, F_CQ) == 0 then
+                    local k = KILLER[ply]
+                    if not k then k = {0, 0}; KILLER[ply] = k end
+                    if k[1] ~= m then k[2] = k[1]; k[1] = m end
+                    local from = band(m, 0x3F)
+                    local to = band(rshift(m, 6), 0x3F)
+                    local pt = band(st.b[from], 7)
+                    local h = HISTORY[pt]
+                    if not h then h = {}; HISTORY[pt] = h end
+                    h[to] = (h[to] or 0) + depth * depth
+                end
+                break
+            end
+        else
+            unmake_move(st)
+        end
+    end
+
+    if legal_count == 0 then
+        if in_chk then return -MATE + ply end
+        return 0
+    end
+
+    local tt_flag
+    if best_score <= alpha_orig then tt_flag = 2
+    elseif best_score >= beta then tt_flag = 1
+    else tt_flag = 0 end
+    TT[tt_idx] = { z = st.z, move = best_move, score = best_score, depth = depth, flag = tt_flag }
+    return best_score
+end
+
+local function run_search(st, max_depth, time_ms, multipv, on_progress)
+    search_start = now_s()
+    search_deadline = search_start + time_ms / 1000
+    search_nodes = 0
+    search_timeout = false
+    search_abort = false
+    search_last_yield = search_start
+    to_check = 0
+
+    local root_pseudo = {}
+    local n = gen_pseudo(st, root_pseudo, false)
+    if n == 0 then return nil, {}, 0, 0, 0 end
+
+    local legal_moves = {}
+    local mover_white = st.white
+    local my_king = mover_white and st.king_sq.w or st.king_sq.b
+    for i = 1, n do
+        local m = root_pseudo[i]
+        make_move(st, m)
+        if not attacked(st, my_king, st.white) then legal_moves[#legal_moves + 1] = m end
+        unmake_move(st)
+    end
+    if #legal_moves == 0 then return nil, {}, 0, 0, 0 end
+
+    local best_move = nil
+    local best_results = {}
+    local best_score = 0
+    local best_depth = 0
+
+    for depth = 1, max_depth do
+        task.wait()
+        if search_abort then break end
+        local iter_scores = {}
+        local aborted = false
+
+        for i, m in ipairs(legal_moves) do
+            if search_abort or now_s() > search_deadline then aborted = true; break end
+            make_move(st, m)
+            local sc
+            if i == 1 then
+                sc = -negamax(st, depth - 1, -INF, INF, 1, false)
+            else
+                sc = -negamax(st, depth - 1, -INF, -best_score + 1, 1, false)
+                if sc > best_score and not search_timeout and not search_abort then
+                    sc = -negamax(st, depth - 1, -INF, INF, 1, false)
+                end
+            end
+            unmake_move(st)
+            if search_timeout or search_abort then aborted = true; break end
+            iter_scores[i] = sc
+        end
+
+        if not aborted then
+            local indexed = {}
+            for i, m in ipairs(legal_moves) do
+                indexed[i] = { idx=i, move=m, score=iter_scores[i] or 0 }
+            end
+            table.sort(indexed, function(a, b) return a.score > b.score end)
+            best_move = indexed[1].move
+            best_score = indexed[1].score
+            best_depth = depth
+            best_results = {}
+            for k = 1, min(multipv, #indexed) do
+                local it = indexed[k]
+                local fm = it.move
+                best_results[k] = {
+                    from_idx = band(fm, 0x3F),
+                    to_idx = band(rshift(fm, 6), 0x3F),
+                    promo = band(rshift(fm, 12), 0x7),
+                    score = it.score,
+                }
+            end
+            local new_moves = {}
+            for i, it in ipairs(indexed) do new_moves[i] = it.move end
+            legal_moves = new_moves
+            if on_progress then pcall(on_progress, best_results, best_score, best_depth, search_nodes, now_s() - search_start) end
+        else
+            break
+        end
+    end
+
+    return best_move, best_results, best_score, best_depth, search_nodes
+end
+
+-- =========================================================
+-- 11 CLOUD
+-- =========================================================
+local function http_get(url)
+    if type(request) == "function" then
+        local ok, res = pcall(request, {Url=url, Method="GET"})
+        if ok and type(res) == "table" and res.Body then return res.StatusCode or 0, res.Body end
+    end
+    if type(http_request) == "function" then
+        local ok, res = pcall(http_request, {Url=url, Method="GET"})
+        if ok and type(res) == "table" and res.Body then return res.StatusCode or 0, res.Body end
+    end
+    if type(syn) == "table" and syn.request then
+        local ok, res = pcall(syn.request, {Url=url, Method="GET"})
+        if ok and type(res) == "table" and res.Body then return res.StatusCode or 0, res.Body end
+    end
+    local ok, body = pcall(function() return game:HttpGet(url) end)
+    if ok and type(body) == "string" then return 200, body end
+    return 0, ""
+end
+
+local function uci_to_move(uci)
+    if type(uci) ~= "string" or #uci < 4 then return nil end
+    local from_sq = SQ_TO_IDX[uci:sub(1, 2)]
+    local to_sq = SQ_TO_IDX[uci:sub(3, 4)]
+    if not from_sq or not to_sq then return nil end
+    local promo = 0
+    if #uci >= 5 then
+        local c = uci:sub(5, 5)
+        if c == "q" then promo = 4
+        elseif c == "r" then promo = 3
+        elseif c == "b" then promo = 2
+        elseif c == "n" then promo = 1 end
+    end
+    return { from_idx = from_sq, to_idx = to_sq, promo = promo }
+end
+
+local function parse_cloud_pvs(pvs)
+    local results = {}
+    for i, pv in ipairs(pvs) do
+        if type(pv.moves) == "string" then
+            local first_move = pv.moves:match("^(%S+)")
+            if first_move then
+                local parsed = uci_to_move(first_move)
+                if parsed then
+                    local score
+                    if pv.mate then
+                        score = pv.mate > 0 and (MATE - pv.mate * 100) or -(MATE + pv.mate * 100)
+                    else
+                        score = pv.cp or 0
+                    end
+                    results[i] = {
+                        from_idx = parsed.from_idx, to_idx = parsed.to_idx,
+                        promo = parsed.promo, score = score, uci = first_move,
+                    }
+                end
+            end
+        end
+    end
+    return results
+end
+
+local function cloud_cache_put(fen, entry)
+    STATE.cloud_cache[fen] = entry
+    table.insert(STATE.cloud_cache_order, fen)
+    while #STATE.cloud_cache_order > 256 do
+        local old = table.remove(STATE.cloud_cache_order, 1)
+        if STATE.cloud_cache[old] then STATE.cloud_cache[old] = nil end
+    end
+end
+
+local function request_cloud_eval(fen, multipv)
+    if now_s() < STATE.cloud_rate_backoff_until then
+        STATE.cloud_fail_count = STATE.cloud_fail_count + 1
+        STATE.dirty.sys = true
+        return
+    end
+    local cached = STATE.cloud_cache[fen]
+    if cached and (now_s() - cached.ts) < 120 then
+        STATE.cloud_hit_count = STATE.cloud_hit_count + 1
+        STATE.cloud_result = cached
+        STATE.cloud_result_sig = STATE.cloud_pending_sig
+        STATE.dirty.sys = true
+        return
+    end
+    local url = "https://lichess.org/api/cloud-eval?fen=" .. HttpService:UrlEncode(fen) .. "&multiPv=" .. tostring(multipv)
+    STATE.cloud_req_count = STATE.cloud_req_count + 1
+    local t0 = now_s()
+    local code, body = http_get(url)
+    STATE.cloud_last_latency_ms = (now_s() - t0) * 1000
+    STATE.dirty.sys = true
+
+    if code == 200 and body and body ~= "" then
+        local ok, data = pcall(function() return HttpService:JSONDecode(body) end)
+        if ok and type(data) == "table" and data.pvs and data.pvs[1] then
+            local results = parse_cloud_pvs(data.pvs)
+            if results[1] then
+                local entry = {
+                    eval = results[1].score,
+                    results = results,
+                    depth = data.depth or 0,
+                    knodes = data.knodes or 0,
+                    ts = now_s(),
+                }
+                cloud_cache_put(fen, entry)
+                STATE.cloud_result = entry
+                STATE.cloud_result_sig = STATE.cloud_pending_sig
+                STATE.cloud_consec_429 = 0
+                return
+            end
+        end
+        STATE.cloud_fail_count = STATE.cloud_fail_count + 1
+    elseif code == 429 then
+        STATE.cloud_consec_429 = STATE.cloud_consec_429 + 1
+        local backoff = min(300, 30 * STATE.cloud_consec_429)
+        STATE.cloud_rate_backoff_until = now_s() + backoff
+        STATE.cloud_fail_count = STATE.cloud_fail_count + 1
+    else
+        STATE.cloud_fail_count = STATE.cloud_fail_count + 1
+    end
+end
+
+-- =========================================================
+-- 12 SCAN
+-- =========================================================
 local function get_board()
     local pg = lp:FindFirstChild("PlayerGui")
     local fs = pg and pg:FindFirstChild("ForkStudy")
@@ -157,119 +1145,225 @@ local function get_board()
     return st and st:FindFirstChild("Board"), fs, st
 end
 
-local function get_square_rect(board, sq_name)
-    local sq = board and board:FindFirstChild(sq_name)
-    if sq and sq:IsA("GuiObject") then
-        local p = safe_get(sq, "AbsolutePosition", Vector2.new(0,0))
-        local s = safe_get(sq, "AbsoluteSize", Vector2.new(0,0))
-        if s.X > 0 and s.Y > 0 then
-            return {x1=p.X, y1=p.Y, x2=p.X+s.X, y2=p.Y+s.Y, w=s.X, h=s.Y}
+local function is_visible_chain(ch, board)
+    local cached = STATE.vis_cache[ch]
+    if cached ~= nil then return cached end
+    local result = true
+    if not ch:IsA("GuiObject") or not ch.Visible then result = false
+    else
+        local cur = ch.Parent
+        while cur and cur ~= board and cur ~= game do
+            if cur:IsA("GuiObject") and not cur.Visible then result = false; break end
+            if cur:IsA("ScreenGui") and not cur.Enabled then result = false; break end
+            cur = cur.Parent
+        end
+        if result and board and board:IsA("GuiObject") and not board.Visible then result = false end
+    end
+    STATE.vis_cache[ch] = result
+    return result
+end
+
+local function refresh_rect_cache(board)
+    local cache = {}
+    for idx = 0, 63 do
+        local sq_name = IDX_TO_SQ[idx]
+        local sq = board:FindFirstChild(sq_name)
+        if sq and sq:IsA("GuiObject") then
+            local p = safe_get(sq, "AbsolutePosition", Vector2.new(0, 0))
+            local s = safe_get(sq, "AbsoluteSize", Vector2.new(0, 0))
+            if s.X > 0 and s.Y > 0 then
+                cache[idx] = { x1 = p.X, y1 = p.Y, x2 = p.X + s.X, y2 = p.Y + s.Y, cx = p.X + s.X * 0.5, cy = p.Y + s.Y * 0.5 }
+            end
         end
     end
-    return nil
+    STATE.rect_cache = cache
+    STATE.rect_cache_ts = now_s()
+    local sz = safe_get(board, "AbsoluteSize", Vector2.new(0, 0))
+    STATE.rect_cache_size = sz.X * 1000 + sz.Y
 end
 
-local function is_visible_chain(ch, board)
-    if not ch:IsA("GuiObject") or not ch.Visible then return false end
-    local cur = ch.Parent
-    while cur and cur ~= board and cur ~= game do
-        if cur:IsA("GuiObject") and not cur.Visible then return false end
-        if cur:IsA("ScreenGui") and not cur.Enabled then return false end
-        cur = cur.Parent
+local function scan_board_pieces()
+    local t0 = now_s()
+    local board = get_board()
+    if not board then
+        STATE.board_array = {}
+        STATE.board_map = {}
+        STATE.pieces_found = 0
+        STATE.board_sig = 0
+        return false
     end
-    if board and board:IsA("GuiObject") and not board.Visible then return false end
-    return true
+    local bsize = safe_get(board, "AbsoluteSize", Vector2.new(0, 0))
+    local bsize_sig = bsize.X * 1000 + bsize.Y
+    if not STATE.rect_cache or (now_s() - STATE.rect_cache_ts) > 2 or STATE.rect_cache_size ~= bsize_sig then
+        refresh_rect_cache(board)
+    end
+    local rect_cache = STATE.rect_cache
+    if not rect_cache then return false end
+
+    STATE.vis_cache = {}
+    local found_array = {}
+    local found_map = {}
+
+    for _, ch in ipairs(board:GetDescendants()) do
+        local color_ch, type_ch = ch.Name:match("^[a-h][1-8]_([wb])([pnbrqk])$")
+        if color_ch and type_ch then
+            if is_visible_chain(ch, board) then
+                local sz = safe_get(ch, "AbsoluteSize", Vector2.new(0, 0))
+                local ps = safe_get(ch, "AbsolutePosition", Vector2.new(0, 0))
+                if sz.X >= 4 and sz.Y >= 4 then
+                    local cx, cy = ps.X + sz.X * 0.5, ps.Y + sz.Y * 0.5
+                    for idx = 0, 63 do
+                        local r = rect_cache[idx]
+                        if r and cx >= r.x1 - 10 and cx <= r.x2 + 10 and cy >= r.y1 - 10 and cy <= r.y2 + 10 then
+                            local code = PIECE_NAME_TO_CODE[color_ch .. type_ch]
+                            if code then
+                                found_array[idx] = code
+                                found_map[IDX_TO_SQ[idx]] = CODE_TO_CHAR[code]
+                            end
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    STATE.vis_cache = {}
+
+    -- build sig
+    local sig = 0
+    local count = 0
+    for idx = 0, 63 do
+        local p = found_array[idx] or 0
+        if p ~= 0 then count = count + 1 end
+        sig = (sig * 31 + p * 17 + idx * 13) % 2147483647
+    end
+
+    if sig ~= STATE.board_sig then
+        STATE.prev_board_sig = STATE.board_sig
+        STATE.board_sig = sig
+        STATE.dirty.ovr = true
+        STATE.dirty.eng = true
+    end
+
+    STATE.board_array = found_array
+    STATE.board_map = found_map
+    STATE.pieces_found = count
+    STATE.scan_time_ms = (now_s() - t0) * 1000
+    return count > 0
 end
 
--- =========================================================
--- CASTLING / EP TRACKING VIA BOARD DIFF
--- =========================================================
-local function update_castling_and_ep(new_map)
-    local prev = STATE.prev_board_map
+local function make_chess_state_from_board()
+    local st = new_state()
+    for idx = 0, 63 do st.b[idx] = 0 end
+    local pieces = STATE.board_array or {}
+    local kw, kb = 4, 60
+    for idx = 0, 63 do
+        local p = pieces[idx] or 0
+        if p ~= 0 then
+            st.b[idx] = p
+            if p == P_WK then kw = idx
+            elseif p == P_BK then kb = idx end
+            local pt = band(p, 7)
+            local is_w = p < 8
+            st.z = bxor(st.z, ZOB.piece[p][idx])
+            if is_w then st.acc_w = st.acc_w + PST_W[pt][idx]
+            else st.acc_b = st.acc_b + PST_B[pt][idx] end
+        end
+    end
+    st.king_sq.w = kw
+    st.king_sq.b = kb
 
-    -- Reset castling kalau match baru
+    local c = STATE.castling or {}
+    local mask = 0
+    if c.wk then mask = bor(mask, 1) end
+    if c.wq then mask = bor(mask, 2) end
+    if c.bk then mask = bor(mask, 4) end
+    if c.bq then mask = bor(mask, 8) end
+    st.castling = mask
+    st.z = bxor(st.z, ZOB.castle[mask])
+
+    if STATE.ep_square then
+        local ep_idx = (STATE.ep_square[2] - 1) * 8 + (STATE.ep_square[1] - 1)
+        if ep_idx >= 0 and ep_idx < 64 then
+            st.ep = ep_idx
+            st.z = bxor(st.z, ZOB.ep[ep_idx])
+        end
+    end
+
+    st.white = (STATE.my_side == "w")
+    if not st.white then st.z = bxor(st.z, ZOB.side) end
+    return st
+end
+
+local function update_castling_and_ep()
+    local new_map = STATE.board_map
     if STATE.match_id and STATE.match_id ~= STATE.last_match_sig then
         STATE.castling = { wk=true, wq=true, bk=true, bq=true }
         STATE.king_moved = { w=false, b=false }
         STATE.rook_moved = { h1=false, a1=false, h8=false, a8=false }
         STATE.last_match_sig = STATE.match_id
     end
-
-    -- King / rook tidak di posisi awal = hak castling ilang permanen
     if new_map["e1"] ~= "K" then STATE.king_moved.w = true end
     if new_map["e8"] ~= "k" then STATE.king_moved.b = true end
     if new_map["h1"] ~= "R" then STATE.rook_moved.h1 = true end
     if new_map["a1"] ~= "R" then STATE.rook_moved.a1 = true end
     if new_map["h8"] ~= "r" then STATE.rook_moved.h8 = true end
     if new_map["a8"] ~= "r" then STATE.rook_moved.a8 = true end
-
     STATE.castling.wk = (not STATE.king_moved.w) and (not STATE.rook_moved.h1)
     STATE.castling.wq = (not STATE.king_moved.w) and (not STATE.rook_moved.a1)
     STATE.castling.bk = (not STATE.king_moved.b) and (not STATE.rook_moved.h8)
     STATE.castling.bq = (not STATE.king_moved.b) and (not STATE.rook_moved.a8)
-
-    -- Deteksi EP: jika sebelumnya ada pawn di rank 2/7 dan sekarang di rank 4/5 dengan file sama = double push
-    STATE.ep_square = nil
-    if prev and next(prev) then
-        for sq, piece in pairs(new_map) do
-            if piece == "P" or piece == "p" then
-                local file = sq:sub(1,1)
-                local rank = tonumber(sq:sub(2,2))
-                if piece == "P" and rank == 4 then
-                    local from_sq = file .. "2"
-                    if prev[from_sq] == "P" and prev[file .. "3"] == nil then
-                        STATE.ep_square = { string.byte(file) - 96, 3 }
-                    end
-                elseif piece == "p" and rank == 5 then
-                    local from_sq = file .. "7"
-                    if prev[from_sq] == "p" and prev[file .. "6"] == nil then
-                        STATE.ep_square = { string.byte(file) - 96, 6 }
-                    end
-                end
-            end
-        end
-    end
 end
 
--- =========================================================
--- SCAN BOARD
--- =========================================================
-local function scan_board_pieces()
-    local t0 = now_s()
-    local board = get_board()
-    if not board then return false end
-
-    local found = {}
-    for _, ch in ipairs(board:GetDescendants()) do
-        local sq_name, color_ch, type_ch = ch.Name:match("^([a-h][1-8])_([wb])([pnbrqk])$")
-        if sq_name and is_visible_chain(ch, board) then
-            local sz = safe_get(ch, "AbsoluteSize", Vector2.new(0, 0))
-            if sz.X >= 4 and sz.Y >= 4 then
-                found[sq_name] = COLOR_MAP[color_ch] and TYPE_MAP[type_ch] or string.lower(TYPE_MAP[type_ch])
+local function state_to_fen(st)
+    local rows = {}
+    for y = 7, 0, -1 do
+        local row = ""
+        local empty = 0
+        for x = 0, 7 do
+            local p = st.b[y*8 + x]
+            if p == 0 then empty = empty + 1
+            else
+                if empty > 0 then row = row .. tostring(empty); empty = 0 end
+                row = row .. (CODE_TO_CHAR[p] or "?")
             end
         end
+        if empty > 0 then row = row .. tostring(empty) end
+        rows[#rows + 1] = row
     end
+    local placement = table.concat(rows, "/")
+    local side = st.white and "w" or "b"
+    local castling = ""
+    if band(st.castling, 1) ~= 0 then castling = castling .. "K" end
+    if band(st.castling, 2) ~= 0 then castling = castling .. "Q" end
+    if band(st.castling, 4) ~= 0 then castling = castling .. "k" end
+    if band(st.castling, 8) ~= 0 then castling = castling .. "q" end
+    if castling == "" then castling = "-" end
+    local ep = "-"
+    if st.ep >= 0 then ep = IDX_TO_SQ[st.ep] or "-" end
+    return placement .. " " .. side .. " " .. castling .. " " .. ep .. " 0 1"
+end
 
-    local sig_parts = {}
-    for y = 8, 1, -1 do
-        local row = {}
-        for x = 1, 8 do row[x] = found[FILES[x] .. tostring(y)] or "." end
-        sig_parts[#sig_parts + 1] = table.concat(row)
+local function detect_side()
+    local board = get_board()
+    if not board then return STATE.my_side end
+    local a1 = board:FindFirstChild("a1")
+    local a8 = board:FindFirstChild("a8")
+    if a1 and a8 then
+        local p1 = safe_get(a1, "AbsolutePosition", Vector2.new(0,0))
+        local p8 = safe_get(a8, "AbsolutePosition", Vector2.new(0,0))
+        if p1.Y > p8.Y then return "w" else return "b" end
     end
-    local sig = table.concat(sig_parts, "/")
+    return STATE.my_side
+end
 
-    if sig ~= STATE.board_sig then
-        STATE.prev_board_map = STATE.board_map
-        update_castling_and_ep(found)
-    end
-
-    STATE.board_map = found
-    local count = 0
-    for _ in pairs(found) do count = count + 1 end
-    STATE.pieces_found = count
-    STATE.board_sig = sig
-    STATE.scan_time_ms = (now_s() - t0) * 1000
-    return count > 0
+local function detect_phase()
+    local n = STATE.pieces_found
+    if #STATE.move_history < 10 then return "opening" end
+    if n <= 12 then return "endgame" end
+    if n <= 24 then return "endgame-approach" end
+    return "middlegame"
 end
 
 local function find_match_id()
@@ -297,969 +1391,15 @@ local function find_match_id()
     return nil
 end
 
-local function detect_side()
-    local board = get_board()
-    if not board then return STATE.my_side end
-    local a1 = board:FindFirstChild("a1")
-    local a8 = board:FindFirstChild("a8")
-    if a1 and a8 then
-        local p1 = safe_get(a1, "AbsolutePosition", Vector2.new(0,0))
-        local p8 = safe_get(a8, "AbsolutePosition", Vector2.new(0,0))
-        if p1.Y > p8.Y then return "w" else return "b" end
-    end
-    return STATE.my_side
-end
-
-local function detect_phase()
-    local n = STATE.pieces_found
-    if #STATE.move_history < 10 then return "opening" end
-    if n <= 12 then return "endgame" end
-    if n <= 24 then return "endgame-approach" end
-    return "middlegame"
-end
-
--- =========================================================
--- PROFILES
--- =========================================================
-local PROFILES = {
-    universal = { name="Universal GM", style="Balanced", personality="Adaptive",
-        bias={creative=0} },
-    positional = { name="Positional Master", style="Strategic", personality="Patient",
-        bias={creative=0} },
-    tactical = { name="Tactical Genius", style="Sharp", personality="Aggressive",
-        bias={creative=0} },
-    attacking = { name="Attacking GM", style="Aggressive", personality="Fierce",
-        bias={creative=0} },
-    defensive = { name="Defensive Master", style="Solid", personality="Cautious",
-        bias={creative=0} },
-    endgame = { name="Endgame Virtuoso", style="Technical", personality="Methodical",
-        bias={creative=0} },
-    creative = { name="Creative Genius", style="Dynamic", personality="Unpredictable",
-        bias={creative=14} },
-}
-local function current_profile() return PROFILES[CONFIG.profile] or PROFILES.universal end
-
--- =========================================================
--- LOCAL LUA ENGINE
--- =========================================================
-local PVAL = { P=100, N=320, B=330, R=500, Q=900, K=20000 }
-local MATE = 100000
-local INF = MATE * 2
-
-local PST = {
-P = {{0,0,0,0,0,0,0,0},{50,50,50,50,50,50,50,50},{10,10,20,30,30,20,10,10},{5,5,10,25,25,10,5,5},{0,0,0,20,20,0,0,0},{5,-5,-10,0,0,-10,-5,5},{5,10,10,-20,-20,10,10,5},{0,0,0,0,0,0,0,0}},
-N = {{-50,-40,-30,-30,-30,-30,-40,-50},{-40,-20,0,0,0,0,-20,-40},{-30,0,10,15,15,10,0,-30},{-30,5,15,20,20,15,5,-30},{-30,0,15,20,20,15,0,-30},{-30,5,10,15,15,10,5,-30},{-40,-20,0,5,5,0,-20,-40},{-50,-40,-30,-30,-30,-30,-40,-50}},
-B = {{-20,-10,-10,-10,-10,-10,-10,-20},{-10,0,0,0,0,0,0,-10},{-10,0,5,10,10,5,0,-10},{-10,5,5,10,10,5,5,-10},{-10,0,10,10,10,10,0,-10},{-10,10,10,10,10,10,10,-10},{-10,5,0,0,0,0,5,-10},{-20,-10,-10,-10,-10,-10,-10,-20}},
-R = {{0,0,0,0,0,0,0,0},{5,10,10,10,10,10,10,5},{-5,0,0,0,0,0,0,-5},{-5,0,0,0,0,0,0,-5},{-5,0,0,0,0,0,0,-5},{-5,0,0,0,0,0,0,-5},{-5,0,0,0,0,0,0,-5},{0,0,0,5,5,0,0,0}},
-Q = {{-20,-10,-10,-5,-5,-10,-10,-20},{-10,0,0,0,0,0,0,-10},{-10,0,5,5,5,5,0,-10},{-5,0,5,5,5,5,0,-5},{0,0,5,5,5,5,0,-5},{-10,5,5,5,5,5,0,-10},{-10,0,5,0,0,0,0,-10},{-20,-10,-10,-5,-5,-10,-10,-20}},
-K = {{-30,-40,-40,-50,-50,-40,-40,-30},{-30,-40,-40,-50,-50,-40,-40,-30},{-30,-40,-40,-50,-50,-40,-40,-30},{-30,-40,-40,-50,-50,-40,-40,-30},{-20,-30,-30,-40,-40,-30,-30,-20},{-10,-20,-20,-20,-20,-20,-20,-10},{20,20,0,0,0,0,20,20},{20,30,10,0,0,10,30,20}},
-}
-
-local function sq_to_xy(sq) return string.byte(sq:sub(1,1)) - 96, tonumber(sq:sub(2,2)) end
-local function xy_to_sq(x, y)
-    if x < 1 or x > 8 or y < 1 or y > 8 then return nil end
-    return FILES[x] .. tostring(y)
-end
-
-local function make_state_from_board()
-    local b = {}
-    for y = 1, 8 do b[y] = {}; for x = 1, 8 do b[y][x] = "" end end
-    for sq_name, ch in pairs(STATE.board_map) do
-        local x, y = sq_to_xy(sq_name)
-        if x and y and type(ch) == "string" and #ch == 1 then b[y][x] = ch end
-    end
-    return {
-        board = b,
-        white_to_move = (STATE.my_side == "w"),
-        castling = {
-            wk = STATE.castling.wk, wq = STATE.castling.wq,
-            bk = STATE.castling.bk, bq = STATE.castling.bq,
-        },
-        ep_square = STATE.ep_square,
-    }
-end
-
-local function clone_state(s)
-    local ns = { board = {}, white_to_move = s.white_to_move,
-        castling = { wk=s.castling.wk, wq=s.castling.wq, bk=s.castling.bk, bq=s.castling.bq },
-        ep_square = s.ep_square and { s.ep_square[1], s.ep_square[2] } or nil }
-    for y = 1, 8 do ns.board[y] = {}; for x = 1, 8 do ns.board[y][x] = s.board[y][x] end end
-    return ns
-end
-
-local function find_king(b, white)
-    local target = white and "K" or "k"
-    for y = 1, 8 do for x = 1, 8 do if b[y][x] == target then return x, y end end end
-    return nil
-end
-
-local function is_attacked(b, tx, ty, by_white)
-    local dir = by_white and -1 or 1
-    local pawn = by_white and "P" or "p"
-    for _, dx in ipairs({-1, 1}) do
-        local px, py = tx + dx, ty + dir
-        if px >= 1 and px <= 8 and py >= 1 and py <= 8 and b[py][px] == pawn then return true end
-    end
-    local knight = by_white and "N" or "n"
-    for _, o in ipairs({{1,2},{2,1},{-1,2},{-2,1},{1,-2},{2,-1},{-1,-2},{-2,-1}}) do
-        local nx, ny = tx + o[1], ty + o[2]
-        if nx >= 1 and nx <= 8 and ny >= 1 and ny <= 8 and b[ny][nx] == knight then return true end
-    end
-    local king = by_white and "K" or "k"
-    for dx = -1, 1 do for dy = -1, 1 do
-        if not (dx == 0 and dy == 0) then
-            local nx, ny = tx + dx, ty + dy
-            if nx >= 1 and nx <= 8 and ny >= 1 and ny <= 8 and b[ny][nx] == king then return true end
-        end
-    end end
-    local rook = by_white and "R" or "r"
-    local queen = by_white and "Q" or "q"
-    local bishop = by_white and "B" or "b"
-    for _, r in ipairs({{1,0},{-1,0},{0,1},{0,-1},{1,1},{1,-1},{-1,1},{-1,-1}}) do
-        local nx, ny = tx + r[1], ty + r[2]
-        while nx >= 1 and nx <= 8 and ny >= 1 and ny <= 8 do
-            local c = b[ny][nx]
-            if c ~= "" then
-                if c == rook or c == queen or ((r[1] ~= 0 and r[2] ~= 0) and c == bishop) then return true end
-                break
-            end
-            nx = nx + r[1]; ny = ny + r[2]
-        end
-    end
-    return false
-end
-
-local function in_check(state, white)
-    local kx, ky = find_king(state.board, white)
-    if not kx then return true end
-    return is_attacked(state.board, kx, ky, not white)
-end
-
-local function add_pawn_promos(moves, fx, fy, tx, ty, white)
-    local promos = white and {"Q","R","B","N"} or {"q","r","b","n"}
-    for _, p in ipairs(promos) do moves[#moves + 1] = { fx=fx, fy=fy, tx=tx, ty=ty, promotion=p } end
-end
-
-local function gen_pseudo_moves(state)
-    local b = state.board
-    local white = state.white_to_move
-    local moves = {}
-    for y = 1, 8 do for x = 1, 8 do
-        local c = b[y][x]
-        if c ~= "" and ((c:match("%u") ~= nil) == white) then
-            local low = string.lower(c)
-            if low == "p" then
-                local dir = white and 1 or -1
-                local start_rank = white and 2 or 7
-                local last_rank = white and 8 or 1
-                if b[y + dir] and b[y + dir][x] == "" then
-                    local ty = y + dir
-                    if ty == last_rank then add_pawn_promos(moves, x, y, x, ty, white)
-                    else
-                        moves[#moves + 1] = { fx=x, fy=y, tx=x, ty=ty }
-                        if y == start_rank and b[y + dir * 2] and b[y + dir * 2][x] == "" then
-                            moves[#moves + 1] = { fx=x, fy=y, tx=x, ty=y + dir * 2 }
-                        end
-                    end
-                end
-                for _, dx in ipairs({-1, 1}) do
-                    local nx, ny = x + dx, y + dir
-                    if nx >= 1 and nx <= 8 and ny >= 1 and ny <= 8 then
-                        local tc = b[ny][nx]
-                        if tc ~= "" and ((tc:match("%u") ~= nil) ~= white) then
-                            if ny == last_rank then add_pawn_promos(moves, x, y, nx, ny, white)
-                            else moves[#moves + 1] = { fx=x, fy=y, tx=nx, ty=ny } end
-                        elseif state.ep_square and state.ep_square[1] == nx and state.ep_square[2] == ny then
-                            moves[#moves + 1] = { fx=x, fy=y, tx=nx, ty=ny, ep=true }
-                        end
-                    end
-                end
-            elseif low == "n" then
-                for _, o in ipairs({{1,2},{2,1},{-1,2},{-2,1},{1,-2},{2,-1},{-1,-2},{-2,-1}}) do
-                    local nx, ny = x + o[1], y + o[2]
-                    if nx >= 1 and nx <= 8 and ny >= 1 and ny <= 8 then
-                        local tc = b[ny][nx]
-                        if tc == "" or ((tc:match("%u") ~= nil) ~= white) then
-                            moves[#moves + 1] = { fx=x, fy=y, tx=nx, ty=ny }
-                        end
-                    end
-                end
-            elseif low == "k" then
-                for dx = -1, 1 do for dy = -1, 1 do
-                    if not (dx == 0 and dy == 0) then
-                        local nx, ny = x + dx, y + dy
-                        if nx >= 1 and nx <= 8 and ny >= 1 and ny <= 8 then
-                            local tc = b[ny][nx]
-                            if tc == "" or ((tc:match("%u") ~= nil) ~= white) then
-                                moves[#moves + 1] = { fx=x, fy=y, tx=nx, ty=ny }
-                            end
-                        end
-                    end
-                end end
-                if white and y == 1 and x == 5 then
-                    if state.castling.wk and b[1][6] == "" and b[1][7] == "" and b[1][8] == "R"
-                       and not is_attacked(b, 5, 1, false) and not is_attacked(b, 6, 1, false) and not is_attacked(b, 7, 1, false) then
-                        moves[#moves + 1] = { fx=5, fy=1, tx=7, ty=1, castle="K" }
-                    end
-                    if state.castling.wq and b[1][4] == "" and b[1][3] == "" and b[1][2] == "" and b[1][1] == "R"
-                       and not is_attacked(b, 5, 1, false) and not is_attacked(b, 4, 1, false) and not is_attacked(b, 3, 1, false) then
-                        moves[#moves + 1] = { fx=5, fy=1, tx=3, ty=1, castle="Q" }
-                    end
-                elseif not white and y == 8 and x == 5 then
-                    if state.castling.bk and b[8][6] == "" and b[8][7] == "" and b[8][8] == "r"
-                       and not is_attacked(b, 5, 8, true) and not is_attacked(b, 6, 8, true) and not is_attacked(b, 7, 8, true) then
-                        moves[#moves + 1] = { fx=5, fy=8, tx=7, ty=8, castle="K" }
-                    end
-                    if state.castling.bq and b[8][4] == "" and b[8][3] == "" and b[8][2] == "" and b[8][1] == "r"
-                       and not is_attacked(b, 5, 8, true) and not is_attacked(b, 4, 8, true) and not is_attacked(b, 3, 8, true) then
-                        moves[#moves + 1] = { fx=5, fy=8, tx=3, ty=8, castle="Q" }
-                    end
-                end
-            else
-                local dirs = {}
-                if low == "r" or low == "q" then dirs[#dirs+1]={1,0}; dirs[#dirs+1]={-1,0}; dirs[#dirs+1]={0,1}; dirs[#dirs+1]={0,-1} end
-                if low == "b" or low == "q" then dirs[#dirs+1]={1,1}; dirs[#dirs+1]={1,-1}; dirs[#dirs+1]={-1,1}; dirs[#dirs+1]={-1,-1} end
-                for _, d in ipairs(dirs) do
-                    local nx, ny = x + d[1], y + d[2]
-                    while nx >= 1 and nx <= 8 and ny >= 1 and ny <= 8 do
-                        local tc = b[ny][nx]
-                        if tc == "" then moves[#moves + 1] = { fx=x, fy=y, tx=nx, ty=ny }
-                        else
-                            if ((tc:match("%u") ~= nil) ~= white) then moves[#moves + 1] = { fx=x, fy=y, tx=nx, ty=ny } end
-                            break
-                        end
-                        nx = nx + d[1]; ny = ny + d[2]
-                    end
-                end
-            end
-        end
-    end end
-    return moves
-end
-
-local function apply_move(state, m)
-    local ns = clone_state(state)
-    local piece = ns.board[m.fy][m.fx]
-    local captured = ns.board[m.ty][m.tx]
-    if m.ep then ns.board[m.fy][m.tx] = "" end
-    ns.board[m.ty][m.tx] = m.promotion or piece
-    ns.board[m.fy][m.fx] = ""
-    if m.castle == "K" then
-        local y = state.white_to_move and 1 or 8
-        ns.board[y][6] = ns.board[y][8]; ns.board[y][8] = ""
-    elseif m.castle == "Q" then
-        local y = state.white_to_move and 1 or 8
-        ns.board[y][4] = ns.board[y][1]; ns.board[y][1] = ""
-    end
-    if piece == "K" then ns.castling.wk = false; ns.castling.wq = false end
-    if piece == "k" then ns.castling.bk = false; ns.castling.bq = false end
-    if m.fx == 1 and m.fy == 1 then ns.castling.wq = false end
-    if m.fx == 8 and m.fy == 1 then ns.castling.wk = false end
-    if m.fx == 1 and m.fy == 8 then ns.castling.bq = false end
-    if m.fx == 8 and m.fy == 8 then ns.castling.bk = false end
-    if captured == "R" then
-        if m.tx == 1 and m.ty == 1 then ns.castling.wq = false end
-        if m.tx == 8 and m.ty == 1 then ns.castling.wk = false end
-    end
-    if captured == "r" then
-        if m.tx == 1 and m.ty == 8 then ns.castling.bq = false end
-        if m.tx == 8 and m.ty == 8 then ns.castling.bk = false end
-    end
-    if string.lower(piece) == "p" and math.abs(m.ty - m.fy) == 2 then
-        ns.ep_square = { m.fx, (m.fy + m.ty) / 2 }
-    else ns.ep_square = nil end
-    ns.white_to_move = not ns.white_to_move
-    return ns
-end
-
-local function gen_legal_moves(state)
-    local pseudo = gen_pseudo_moves(state)
-    local legal = {}
-    for _, m in ipairs(pseudo) do
-        local ns = apply_move(state, m)
-        if not in_check(ns, state.white_to_move) then legal[#legal + 1] = m end
-    end
-    return legal
-end
-
-local function gen_captures(state)
-    local pseudo = gen_pseudo_moves(state)
-    local caps = {}
-    for _, m in ipairs(pseudo) do
-        local cap = state.board[m.ty][m.tx]
-        if cap ~= "" or m.promotion or m.ep then
-            local ns = apply_move(state, m)
-            if not in_check(ns, state.white_to_move) then caps[#caps + 1] = m end
-        end
-    end
-    return caps
-end
-
-local function base_eval_white(state)
-    local b = state.board
-    local score = 0
-    local wb, bb = 0, 0
-    for y = 1, 8 do for x = 1, 8 do
-        local p = b[y][x]
-        if p ~= "" then
-            local upper = string.upper(p)
-            local base = PVAL[upper] or 0
-            local is_w = p == upper
-            local pst = PST[upper]
-            local row_idx = is_w and (9 - y) or y
-            local pv = base + pst[row_idx][x]
-            if is_w then score = score + pv; if upper == "B" then wb = wb + 1 end
-            else score = score - pv; if upper == "B" then bb = bb + 1 end end
-        end
-    end end
-    if wb >= 2 then score = score + 25 end
-    if bb >= 2 then score = score - 25 end
-    for y = 1, 8 do for x = 1, 8 do
-        local p = b[y][x]
-        if p == "R" or p == "r" then
-            local open = true
-            for yy = 1, 8 do local c = b[yy][x]; if c == "P" or c == "p" then open = false; break end end
-            if open then if p == "R" then score = score + 12 else score = score - 12 end end
-        end
-    end end
-    return score
-end
-
-local function profile_adjustment_white(state)
-    local id = CONFIG.profile
-    if id == "universal" then return 0 end
-
-    local b = state.board
-    local score = 0
-    local piece_count = 0
-    for y = 1, 8 do
-        for x = 1, 8 do
-            if b[y][x] ~= "" then piece_count = piece_count + 1 end
-        end
-    end
-    local wkx, wky = find_king(b, true)
-    local bkx, bky = find_king(b, false)
-
-    for y = 1, 8 do
-        for x = 1, 8 do
-            local p = b[y][x]
-            if p ~= "" then
-                local white = p == string.upper(p)
-                local low = string.lower(p)
-                local sign = white and 1 or -1
-
-                if id == "positional" and (low == "n" or low == "b" or low == "p") then
-                    local centrality = 4.5 - (math.abs(4.5 - x) + math.abs(4.5 - y)) * 0.5
-                    score = score + sign * centrality * (low == "p" and 3 or 5)
-                elseif id == "tactical" and (low == "q" or low == "r" or low == "b" or low == "n") then
-                    local attacked = is_attacked(b, x, y, not white)
-                    local defended = is_attacked(b, x, y, white)
-                    if attacked and not defended and low ~= "k" then
-                        score = score - sign * math.min(PVAL[string.upper(p)] * 0.10, 55)
-                    end
-                elseif id == "attacking" and (low == "q" or low == "r" or low == "b" or low == "n") then
-                    local kx, ky = white and bkx or wkx, white and bky or wky
-                    if kx and ky then
-                        local dist = math.max(math.abs(kx - x), math.abs(ky - y))
-                        score = score + sign * math.max(0, 4 - dist) * (low == "q" and 7 or 4)
-                    end
-                elseif id == "defensive" and low == "k" then
-                    local kx, ky = x, y
-                    if is_attacked(b, kx, ky, not white) then score = score - sign * 90 end
-                    for dx = -1, 1 do
-                        for dy = -1, 1 do
-                            if not (dx == 0 and dy == 0) then
-                                local nx, ny = kx + dx, ky + dy
-                                if nx >= 1 and nx <= 8 and ny >= 1 and ny <= 8 then
-                                    local guard = b[ny][nx]
-                                    if guard ~= "" and ((guard == string.upper(guard)) == white) then
-                                        score = score + sign * 4
-                                    end
-                                end
-                            end
-                        end
-                    end
-                elseif id == "endgame" and piece_count <= 12 and low == "k" then
-                    local centrality = 3.5 - math.max(math.abs(4.5 - x), math.abs(4.5 - y))
-                    score = score + sign * centrality * 12
-                end
-            end
-        end
-    end
-
-    if id == "endgame" and piece_count <= 12 then
-        for y = 1, 8 do
-            for x = 1, 8 do
-                local p = b[y][x]
-                if p == "P" then score = score + (y - 2) * 5
-                elseif p == "p" then score = score - (7 - y) * 5 end
-            end
-        end
-    end
-    return score
-end
-
-local function eval(state)
-    local score = base_eval_white(state) + profile_adjustment_white(state)
-    local prof = current_profile()
-    local bias = prof.bias
-    if bias.creative ~= 0 then
-        local h = 0
-        for y = 1, 8 do for x = 1, 8 do
-            local p = state.board[y][x]
-            if p ~= "" then h = (h * 31 + string.byte(p) + x * 7 + y * 13) % 997 end
-        end end
-        score = score + ((h % (bias.creative * 2 + 1)) - bias.creative)
-    end
-    if not state.white_to_move then score = -score end
-    return score
-end
-
-local search_start = 0
-local search_budget_s = 0.5
-local search_timeout = false
-local search_nodes = 0
-local search_abort = false
-local search_last_yield = 0
-local search_stop_on_cloud_sig = nil
-local search_tt = {}
-local search_tt_count = 0
-
-local function check_search_timeout()
-    search_nodes = search_nodes + 1
-    if search_nodes % 500 == 0 then
-        if search_stop_on_cloud_sig and STATE.cloud_result_sig == search_stop_on_cloud_sig then
-            search_abort = true
-            return true
-        end
-        if search_abort then return true end
-        local now = now_s()
-        if now - search_start > search_budget_s then search_timeout = true; return true end
-        if now - search_last_yield > 0.1 then search_last_yield = now; task.wait() end
-    end
-    return false
-end
-
-local function order_moves(state, moves)
-    local b = state.board
-    local function key(m)
-        local cap = b[m.ty][m.tx]
-        local val = 0
-        if cap ~= "" then
-            val = (PVAL[string.upper(cap)] or 100) * 10 - ((PVAL[string.upper(b[m.fy][m.fx])] or 100) / 10)
-        end
-        if m.promotion then val = val + 900 end
-        if m.ep then val = val + 100 end
-        return val
-    end
-    local keys = {}
-    for i, m in ipairs(moves) do keys[i] = { i=i, k=key(m) } end
-    table.sort(keys, function(a, c) return a.k > c.k end)
-    local sorted = {}
-    for i, item in ipairs(keys) do sorted[i] = moves[item.i] end
-    return sorted
-end
-
-local function quiescence(state, alpha, beta, depth)
-    if check_search_timeout() then return 0 end
-
-    local checked = in_check(state, state.white_to_move)
-    if depth >= CONFIG.quiescence_max and not checked then return eval(state) end
-
-    if depth >= CONFIG.quiescence_max + 6 then
-        if not checked then return eval(state) end
-        local evasions = gen_legal_moves(state)
-        if #evasions == 0 then return -(MATE - depth) end
-        local best_evasion = -INF
-        for _, m in ipairs(order_moves(state, evasions)) do
-            local sc = -eval(apply_move(state, m))
-            if sc > best_evasion then best_evasion = sc end
-        end
-        return best_evasion
-    end
-
-    if checked then
-        local evasions = order_moves(state, gen_legal_moves(state))
-        if #evasions == 0 then return -(MATE - depth) end
-        local best = -INF
-        for _, m in ipairs(evasions) do
-            local sc = -quiescence(apply_move(state, m), -beta, -alpha, depth + 1)
-            if search_timeout or search_abort then return 0 end
-            if sc > best then best = sc end
-            if sc > alpha then alpha = sc end
-            if alpha >= beta then break end
-        end
-        return best
-    end
-
-    local stand = eval(state)
-    if stand >= beta then return beta end
-    if stand > alpha then alpha = stand end
-    local caps = order_moves(state, gen_captures(state))
-    for _, m in ipairs(caps) do
-        local ns = apply_move(state, m)
-        local sc = -quiescence(ns, -beta, -alpha, depth + 1)
-        if search_timeout or search_abort then return 0 end
-        if sc >= beta then return beta end
-        if sc > alpha then alpha = sc end
-    end
-    return alpha
-end
-
-local function search_position_key(state)
-    local h1, h2 = 2166136261, 2246822519
-    local idx = 0
-    for y = 1, 8 do
-        for x = 1, 8 do
-            idx = idx + 1
-            local p = state.board[y][x]
-            local code = p == "" and 0 or string.byte(p)
-            h1 = (h1 * 33 + code + idx) % 4294967296
-            h2 = (h2 * 65599 + code * 17 + idx) % 4294967296
-        end
-    end
-    local c = state.castling
-    local rights = (c.wk and "K" or "") .. (c.wq and "Q" or "") .. (c.bk and "k" or "") .. (c.bq and "q" or "-")
-    local ep = state.ep_square and (tostring(state.ep_square[1]) .. tostring(state.ep_square[2])) or "-"
-    return tostring(math.floor(h1)) .. ":" .. tostring(math.floor(h2)) .. ":" ..
-        (state.white_to_move and "w" or "b") .. ":" .. rights .. ":" .. ep
-end
-
-local function moves_match(a, b)
-    return a and b and a.fx == b.fx and a.fy == b.fy and a.tx == b.tx and a.ty == b.ty
-end
-
-local function negamax(state, depth, alpha, beta, ply)
-    if check_search_timeout() then return 0 end
-    if depth <= 0 then return quiescence(state, alpha, beta, 0) end
-
-    local checked = in_check(state, state.white_to_move)
-    if checked and ply < 6 then depth = depth + 1 end
-
-    local alpha_original, beta_original = alpha, beta
-    local key = search_position_key(state)
-    local cached = search_tt[key]
-    if cached and cached.depth >= depth then
-        if cached.bound == "exact" then return cached.score end
-        if cached.bound == "lower" and cached.score >= beta then return cached.score end
-        if cached.bound == "upper" and cached.score <= alpha then return cached.score end
-    end
-
-    local moves = gen_legal_moves(state)
-    if #moves == 0 then
-        if checked then return -(MATE - ply) end
-        return 0
-    end
-
-    moves = order_moves(state, moves)
-    if cached and cached.move then
-        for i, m in ipairs(moves) do
-            if moves_match(m, cached.move) then
-                table.remove(moves, i)
-                table.insert(moves, 1, m)
-                break
-            end
-        end
-    end
-
-    local best, best_move = -INF, nil
-    for _, m in ipairs(moves) do
-        local ns = apply_move(state, m)
-        local sc = -negamax(ns, depth - 1, -beta, -alpha, ply + 1)
-        if search_timeout or search_abort then return 0 end
-        if sc > best then best = sc; best_move = m end
-        if sc > alpha then alpha = sc end
-        if alpha >= beta then break end
-    end
-
-    if not search_timeout and not search_abort and math.abs(best) < MATE - 1000 then
-        local bound = "exact"
-        if best <= alpha_original then bound = "upper"
-        elseif best >= beta_original then bound = "lower" end
-        local can_store = search_tt[key] ~= nil or search_tt_count < 50000
-        if can_store then
-            if not search_tt[key] then search_tt_count = search_tt_count + 1 end
-            search_tt[key] = { depth = depth, score = best, bound = bound, move = best_move }
-        end
-    end
-    return best
-end
-
-local function run_engine_search(state, max_depth, time_ms, multipv, on_progress)
-    search_abort = false
-    search_timeout = false
-    search_nodes = 0
-    search_tt = {}
-    search_tt_count = 0
-    search_start = now_s()
-    search_last_yield = now_s()
-    search_budget_s = time_ms / 1000
-
-    local root_moves = gen_legal_moves(state)
-    if #root_moves == 0 then return nil, {}, 0, 0, 0, 0 end
-    root_moves = order_moves(state, root_moves)
-
-    local best_move = nil
-    local best_results = {}
-    local best_score = 0
-    local best_depth = 0
-
-    for depth = 1, max_depth do
-        task.wait()
-        local iter_scores = {}
-        local abort_iter = false
-        for i, m in ipairs(root_moves) do
-            if search_abort then abort_iter = true; break end
-            if now_s() - search_start > search_budget_s then abort_iter = true; break end
-            local ns = apply_move(state, m)
-            local sc = -negamax(ns, depth - 1, -INF, INF, 1)
-            if search_abort or search_timeout then abort_iter = true; break end
-            iter_scores[i] = sc
-        end
-        if not abort_iter and not search_timeout then
-            local indexed = {}
-            for i, m in ipairs(root_moves) do indexed[i] = { idx=i, move=m, score=iter_scores[i] or 0 } end
-            table.sort(indexed, function(a, b) return a.score > b.score end)
-            best_move = indexed[1].move
-            best_score = indexed[1].score
-            best_depth = depth
-            best_results = {}
-            for k = 1, math.min(multipv, #indexed) do best_results[k] = indexed[k] end
-            if on_progress then pcall(on_progress, best_results, best_score, best_depth, search_nodes, now_s() - search_start) end
-            local new_order = {}
-            for i, item in ipairs(indexed) do new_order[i] = item.move end
-            root_moves = new_order
-        else break end
-        if search_timeout or search_abort then break end
-    end
-
-    return best_move, best_results, best_score, best_depth, search_nodes, (now_s() - search_start)
-end
-
--- =========================================================
--- FEN BUILDER (pakai castling + ep tracking akurat)
--- =========================================================
-local function state_to_fen(state)
-    local rows = {}
-    for y = 8, 1, -1 do
-        local row = ""
-        local empty = 0
-        for x = 1, 8 do
-            local p = state.board[y][x]
-            if p == "" then empty = empty + 1
-            else
-                if empty > 0 then row = row .. tostring(empty); empty = 0 end
-                row = row .. p
-            end
-        end
-        if empty > 0 then row = row .. tostring(empty) end
-        rows[#rows + 1] = row
-    end
-    local placement = table.concat(rows, "/")
-    local side = state.white_to_move and "w" or "b"
-    local castling = ""
-    if state.castling.wk then castling = castling .. "K" end
-    if state.castling.wq then castling = castling .. "Q" end
-    if state.castling.bk then castling = castling .. "k" end
-    if state.castling.bq then castling = castling .. "q" end
-    if castling == "" then castling = "-" end
-    -- Emit an en-passant target only when at least one legal EP capture exists.
-    -- This keeps the FEN compatible with Lichess/X-FEN-style position keys and
-    -- avoids cloud-cache misses caused by non-capturable double-push targets.
-    local ep = "-"
-    if state.ep_square then
-        for _, move in ipairs(gen_legal_moves(state)) do
-            if move.ep then
-                ep = xy_to_sq(state.ep_square[1], state.ep_square[2]) or "-"
-                break
-            end
-        end
-    end
-    return placement .. " " .. side .. " " .. castling .. " " .. ep .. " 0 1"
-end
-
-local function validate_fen(fen)
-    local parts = {}
-    for p in fen:gmatch("%S+") do parts[#parts + 1] = p end
-    if #parts < 4 then return false end
-    local rows = {}
-    for r in parts[1]:gmatch("[^/]+") do rows[#rows + 1] = r end
-    return #rows == 8
-end
-
-local function check_kings(state)
-    local wk, bk = false, false
-    for y = 1, 8 do for x = 1, 8 do
-        local p = state.board[y][x]
-        if p == "K" then wk = true elseif p == "k" then bk = true end
-    end end
-    return wk and bk
-end
-
--- =========================================================
--- CLOUD EVAL
--- =========================================================
-local cloud_cache = {}
-
-local function http_get(url, timeout_ms)
-    local timeout_s = math.max(0.3, (tonumber(timeout_ms) or CONFIG.cloud_timeout_ms) / 1000)
-    local options = { Url = url, Method = "GET", Timeout = timeout_s }
-    if type(request) == "function" then
-        local ok, res = pcall(request, options)
-        if ok and type(res) == "table" then return res.StatusCode or 0, res.Body or "" end
-        return 0, ""
-    elseif type(http_request) == "function" then
-        local ok, res = pcall(http_request, options)
-        if ok and type(res) == "table" then return res.StatusCode or 0, res.Body or "" end
-        return 0, ""
-    end
-    return 0, ""
-end
-
-local function convert_cloud_pvs(cloud_pvs)
-    local results = {}
-    for _, pv in ipairs(cloud_pvs) do
-        if type(pv) == "table" and type(pv.moves) == "string" then
-            local first_move = pv.moves:match("^(%S+)")
-            local from_sq, to_sq, promotion = first_move and first_move:match("^([a-h][1-8])([a-h][1-8])([qrbn]?)$")
-            if from_sq and to_sq then
-                local fx, fy = sq_to_xy(from_sq)
-                local tx, ty = sq_to_xy(to_sq)
-                if fx and fy and tx and ty then
-                    local score = 0
-                    if type(pv.mate) == "number" then
-                        if pv.mate > 0 then score = MATE - pv.mate * 100
-                        else score = -(MATE + pv.mate * 100) end
-                    elseif type(pv.cp) == "number" then
-                        -- Lichess Cloud Evaluation centipawns are White-perspective scores.
-                        score = pv.cp
-                    end
-                    results[#results + 1] = {
-                        move = { fx = fx, fy = fy, tx = tx, ty = ty },
-                        score = score,
-                        promotion = promotion ~= "" and promotion or nil,
-                    }
-                end
-            end
-        end
-    end
-    return results
-end
-
-local function request_cloud_eval(fen, multipv, expected_sig, timeout_ms)
-    if now_s() < STATE.cloud_rate_backoff_until then
-        STATE.cloud_fail_count = STATE.cloud_fail_count + 1
-        return
-    end
-
-    local cached = cloud_cache[fen]
-    if cached and (now_s() - cached.ts) < 60 then
-        STATE.cloud_hit_count = STATE.cloud_hit_count + 1
-        if STATE.board_sig == expected_sig then
-            STATE.cloud_result = cached
-            STATE.cloud_result_sig = expected_sig
-        end
-        return
-    end
-
-    if STATE.cloud_last_request_at > 0 and (now_s() - STATE.cloud_last_request_at) < 1.0 then
-        STATE.cloud_fail_count = STATE.cloud_fail_count + 1
-        return
-    end
-    STATE.cloud_last_request_at = now_s()
-
-    local url = "https://lichess.org/api/cloud-eval?fen=" .. HttpService:UrlEncode(fen) ..
-        "&multiPv=" .. tostring(math.clamp(tonumber(multipv) or 1, 1, 5)) .. "&variant=standard"
-    STATE.cloud_req_count = STATE.cloud_req_count + 1
-    local t0 = now_s()
-    local code, body = http_get(url, timeout_ms)
-    STATE.cloud_last_latency_ms = (now_s() - t0) * 1000
-
-    if code == 200 and body and body ~= "" then
-        local ok, data = pcall(function() return HttpService:JSONDecode(body) end)
-        if ok and type(data) == "table" and type(data.pvs) == "table" then
-            local results = convert_cloud_pvs(data.pvs)
-            if results[1] then
-                local entry = {
-                    eval = results[1].score,
-                    results = results,
-                    depth = tonumber(data.depth) or 0,
-                    knodes = tonumber(data.knodes) or 0,
-                    ts = now_s(),
-                    source = "cloud",
-                }
-                cloud_cache[fen] = entry
-                if STATE.board_sig == expected_sig then
-                    STATE.cloud_result = entry
-                    STATE.cloud_result_sig = expected_sig
-                end
-                return
-            end
-        end
-        STATE.cloud_fail_count = STATE.cloud_fail_count + 1
-    elseif code == 429 then
-        STATE.cloud_rate_backoff_until = now_s() + 60
-        STATE.cloud_fail_count = STATE.cloud_fail_count + 1
-    else
-        -- 404 normally means this position is not present in the Lichess cloud cache.
-        STATE.cloud_fail_count = STATE.cloud_fail_count + 1
-    end
-end
-
--- =========================================================
--- ARROW — ScreenGui overlay, Frame lines
--- =========================================================
-local arrow_overlay = nil
-
-local function ensure_arrow_overlay()
-    if arrow_overlay and arrow_overlay.Parent then return arrow_overlay end
-    local pg = lp:FindFirstChild("PlayerGui")
-    if not pg then return nil end
-    local stale = pg:FindFirstChild("VonArrowOverlay")
-    if stale then pcall(function() stale:Destroy() end) end
-    local gui = Instance.new("ScreenGui")
-    gui.Name = "VonArrowOverlay"
-    -- AbsolutePosition uses CoreUISafeInsets coordinates; keep this overlay in the same space.
-    gui.IgnoreGuiInset = false
-    gui.ResetOnSpawn = false
-    gui.DisplayOrder = 2147483647
-    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-    gui.Enabled = true
-    gui.Parent = pg
-    arrow_overlay = gui
-    return gui
-end
-
-local function clear_hint()
-    for _, obj in ipairs(STATE.hint_objects) do
-        if obj and obj.Parent then pcall(function() obj:Destroy() end) end
-    end
-    STATE.hint_objects = {}
-end
-
-local function draw_line(overlay, ax, ay, bx, by, thick, color, z, transp)
-    local dx, dy = bx - ax, by - ay
-    local len = math.sqrt(dx*dx + dy*dy)
-    if len < 1 then return end
-    local angle = math.deg(math.atan2(dy, dx))
-    local mx, my = (ax + bx) * 0.5, (ay + by) * 0.5
-    local f = Instance.new("Frame")
-    f.AnchorPoint = Vector2.new(0.5, 0.5)
-    f.Position = UDim2.fromOffset(mx, my)
-    f.Size = UDim2.fromOffset(len, thick)
-    f.BackgroundColor3 = color
-    f.BackgroundTransparency = transp or 0
-    f.BorderSizePixel = 0
-    f.Rotation = angle
-    f.ZIndex = z or 1000
-    f.Active = false
-    f.Parent = overlay
-    STATE.hint_objects[#STATE.hint_objects + 1] = f
-end
-
-local function draw_arrow_screen(fx, fy, tx, ty, color, thick, rank)
-    local overlay = ensure_arrow_overlay()
-    if not overlay then return end
-    local dx, dy = tx - fx, ty - fy
-    local len = math.sqrt(dx*dx + dy*dy)
-    if len < 2 then return end
-    local ux, uy = dx / len, dy / len
-    local head_len = thick * 3.2
-    local end_x = tx - ux * head_len * 0.85
-    local end_y = ty - uy * head_len * 0.85
-    local glow = Color3.new(color.R * 0.7, color.G * 0.6, color.B * 0.4)
-    local z = 1000 + (10 - rank) * 3
-
-    pcall(draw_line, overlay, fx, fy, end_x, end_y, math.floor(thick * 1.8), glow, z, 0.65)
-    pcall(draw_line, overlay, fx, fy, end_x, end_y, thick, color, z + 2, 0.05)
-
-    local base_ang = math.atan2(uy, ux)
-    local wing = math.rad(40)
-    local w1x = end_x + math.cos(base_ang + math.pi + wing) * head_len
-    local w1y = end_y + math.sin(base_ang + math.pi + wing) * head_len
-    local w2x = end_x + math.cos(base_ang + math.pi - wing) * head_len
-    local w2y = end_y + math.sin(base_ang + math.pi - wing) * head_len
-    pcall(draw_line, overlay, end_x, end_y, w1x, w1y, math.floor(thick * 1.8), glow, z, 0.65)
-    pcall(draw_line, overlay, end_x, end_y, w1x, w1y, thick, color, z + 2, 0.05)
-    pcall(draw_line, overlay, end_x, end_y, w2x, w2y, math.floor(thick * 1.8), glow, z, 0.65)
-    pcall(draw_line, overlay, end_x, end_y, w2x, w2y, thick, color, z + 2, 0.05)
-end
-
-local function color_for_eval(eval_white_pov, is_capture, rank)
-    if rank == 1 then
-        if is_capture then return Color3.fromRGB(255, 110, 90) end
-        local my_eval = (STATE.my_side == "w") and eval_white_pov or -eval_white_pov
-        if my_eval > 250 then return Color3.fromRGB(120, 255, 130) end
-        if my_eval < -250 then return Color3.fromRGB(255, 120, 150) end
-        return Color3.fromRGB(255, 220, 60)
-    elseif rank == 2 then
-        return Color3.fromRGB(140, 190, 255)
-    else
-        return Color3.fromRGB(130, 130, 200)
-    end
-end
-
-local last_arrow_sig = ""
-
-local function show_arrows(results, record_history)
-    if not CONFIG.show_hint then return end
-    local board = get_board()
-    if not board then return end
-
-    local sig = ""
-    for i, r in ipairs(results) do
-        if r and r.move then sig = sig .. string.format("%d%d%d%d", r.move.fx, r.move.fy, r.move.tx, r.move.ty) end
-    end
-    if sig == last_arrow_sig and not record_history then return end
-    last_arrow_sig = sig
-
-    clear_hint()
-    STATE.hint_sig = STATE.board_sig
-
-    for i, r in ipairs(results) do
-        if r and r.move then
-            local from_sq = xy_to_sq(r.move.fx, r.move.fy)
-            local to_sq = xy_to_sq(r.move.tx, r.move.ty)
-            if from_sq and to_sq then
-                local from_frame = board:FindFirstChild(from_sq)
-                local to_frame = board:FindFirstChild(to_sq)
-                if from_frame and to_frame then
-                    local fp = safe_get(from_frame, "AbsolutePosition", Vector2.new(0,0))
-                    local fs = safe_get(from_frame, "AbsoluteSize", Vector2.new(0,0))
-                    local tp = safe_get(to_frame, "AbsolutePosition", Vector2.new(0,0))
-                    local ts = safe_get(to_frame, "AbsoluteSize", Vector2.new(0,0))
-                    local fx = fp.X + fs.X * 0.5
-                    local fy = fp.Y + fs.Y * 0.5
-                    local tx = tp.X + ts.X * 0.5
-                    local ty = tp.Y + ts.Y * 0.5
-                    local is_cap = (STATE.board_map[to_sq] ~= nil and STATE.board_map[to_sq] ~= "")
-                    local col = color_for_eval(r.score, is_cap, i)
-                    local thick = i == 1 and CONFIG.arrow_thickness or math.floor(CONFIG.arrow_thickness * 0.72)
-                    pcall(draw_arrow_screen, fx, fy, tx, ty, col, thick, i)
-                end
-            end
-        end
-    end
-
-    if record_history and results[1] and results[1].move then
-        local from_sq = xy_to_sq(results[1].move.fx, results[1].move.fy)
-        local to_sq = xy_to_sq(results[1].move.tx, results[1].move.ty)
-        if from_sq and to_sq then
-            local last = STATE.hint_history[1]
-            if not last or last.from ~= from_sq or last.to ~= to_sq then
-                table.insert(STATE.hint_history, 1, {
-                    from = from_sq, to = to_sq, eval = results[1].score, ts = now_s(), ply = STATE.ply or 0,
-                })
-                while #STATE.hint_history > 20 do table.remove(STATE.hint_history) end
-            end
-        end
-    end
-end
-
--- =========================================================
--- TURN DETECT + MOVE
--- =========================================================
 local function get_turn_text_state()
+    if STATE.turn_label_cache and STATE.turn_label_cache.Parent then
+        local t = safe_get(STATE.turn_label_cache, "Text", "")
+        if type(t) == "string" then
+            local low = string.lower(t)
+            if low:find("your move", 1, true) or low:find("your turn", 1, true) then return true end
+            if low:find("waiting", 1, true) or low:find("opponent", 1, true) then return false end
+        end
+    end
     local _, fs, st = get_board()
     for _, root in ipairs({fs, st}) do
         if root then
@@ -1268,8 +1408,14 @@ local function get_turn_text_state()
                     local t = safe_get(v, "Text", "")
                     if type(t) == "string" then
                         local low = string.lower(t)
-                        if low:find("your move", 1, true) or low:find("your turn", 1, true) then return true end
-                        if low:find("waiting", 1, true) or low:find("opponent", 1, true) then return false end
+                        if low:find("your move", 1, true) or low:find("your turn", 1, true) then
+                            STATE.turn_label_cache = v
+                            return true
+                        end
+                        if low:find("waiting", 1, true) or low:find("opponent", 1, true) then
+                            STATE.turn_label_cache = v
+                            return false
+                        end
                     end
                 end
             end
@@ -1279,7 +1425,7 @@ local function get_turn_text_state()
 end
 
 local function is_match_ended()
-    local _, fs, st = get_board()
+    local board, fs, st = get_board()
     if not fs then return true end
     local post = st and st:FindFirstChild("PostMatch")
     if post and post:IsA("GuiObject") and post.Visible then return true end
@@ -1290,36 +1436,264 @@ local function update_turn_flags()
     if STATE.pieces_found < 8 then return false end
     if STATE.waiting_reflect then
         if STATE.board_map[STATE.last_sent_from] == nil then
-            STATE.waiting_reflect = false; STATE.sig_after_our_move = STATE.board_sig; return false
+            STATE.waiting_reflect = false
+            STATE.sig_after_our_move = STATE.board_sig
+            return false
         end
         if (now_s() - STATE.last_sent_time) > 5 then
-            STATE.waiting_reflect = false; STATE.sig_after_our_move = STATE.board_sig; return false
+            STATE.waiting_reflect = false
+            STATE.sig_after_our_move = STATE.board_sig
+            return false
         end
         return false
     end
-    local turn_text = STATE.turn_text_state
+    local turn_text = get_turn_text_state()
     if turn_text == true then return true
     elseif turn_text == false then return false end
-    if STATE.sig_after_our_move ~= "" and STATE.board_sig ~= STATE.sig_after_our_move then return true end
+    if STATE.sig_after_our_move ~= 0 and STATE.board_sig ~= STATE.sig_after_our_move then return true end
     if STATE.ply == nil then return (STATE.my_side == "w") end
     return false
 end
 
+-- =========================================================
+-- 13 RENDER (arrow pool in board-local space)
+-- =========================================================
+local function ensure_arrow_layer()
+    local board = get_board()
+    if not board then return nil end
+    local layer = STATE.arrow_layer
+    if layer and layer.Parent and layer.Parent == board then return layer end
+    layer = board:FindFirstChild("Von16ArrowLayer")
+    if not layer then
+        layer = Instance.new("Frame")
+        layer.Name = "Von16ArrowLayer"
+        layer.Size = UDim2.fromScale(1, 1)
+        layer.Position = UDim2.fromScale(0, 0)
+        layer.BackgroundTransparency = 1
+        layer.BorderSizePixel = 0
+        layer.ZIndex = 5000
+        layer.ClipsDescendants = false
+        layer.Active = false
+        layer.Parent = board
+    end
+    STATE.arrow_layer = layer
+    STATE.arrow_pool = {}
+    STATE.arrow_pool_used = 0
+    return layer
+end
+
+local function ensure_arrow_pool()
+    local layer = ensure_arrow_layer()
+    if not layer then return end
+    if #STATE.arrow_pool >= 24 then return end
+    for i = #STATE.arrow_pool + 1, 24 do
+        local f = Instance.new("Frame")
+        f.Name = "Arrow_" .. i
+        f.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+        f.BorderSizePixel = 0
+        f.AnchorPoint = Vector2.new(0.5, 0.5)
+        f.Visible = false
+        f.ZIndex = 5000
+        f.Active = false
+        f.Parent = layer
+        STATE.arrow_pool[i] = f
+    end
+end
+
+local function reset_pool()
+    for i = 1, #STATE.arrow_pool do
+        STATE.arrow_pool[i].Visible = false
+    end
+    STATE.arrow_pool_used = 0
+end
+
+local function draw_line_pooled(ax, ay, bx, by, thick, color, z, transp)
+    STATE.arrow_pool_used = STATE.arrow_pool_used + 1
+    local f = STATE.arrow_pool[STATE.arrow_pool_used]
+    if not f then return end
+    local dx, dy = bx - ax, by - ay
+    local len = sqrt(dx*dx + dy*dy)
+    if len < 1 then f.Visible = false; return end
+    local angle = deg(atan2(dy, dx))
+    local mx, my = (ax + bx) * 0.5, (ay + by) * 0.5
+    f.AnchorPoint = Vector2.new(0.5, 0.5)
+    f.Position = UDim2.fromOffset(mx, my)
+    f.Size = UDim2.fromOffset(len, thick)
+    f.BackgroundColor3 = color
+    f.BackgroundTransparency = transp or 0
+    f.Rotation = angle
+    f.ZIndex = z
+    f.Visible = true
+end
+
+local function sq_center_in_board(sq_name, board)
+    local sq = board:FindFirstChild(sq_name)
+    if not sq or not sq:IsA("GuiObject") then return nil, nil end
+    local ap = sq.AbsolutePosition
+    local as = sq.AbsoluteSize
+    local sap = sq.AnchorPoint
+    local sq_tl_x = ap.X - as.X * sap.X
+    local sq_tl_y = ap.Y - as.Y * sap.Y
+    local cx_abs = sq_tl_x + as.X * 0.5
+    local cy_abs = sq_tl_y + as.Y * 0.5
+
+    local bap = board.AbsolutePosition
+    local bas = board.AbsoluteSize
+    local banp = board.AnchorPoint
+    local b_tl_x = bap.X - bas.X * banp.X
+    local b_tl_y = bap.Y - bas.Y * banp.Y
+
+    return cx_abs - b_tl_x, cy_abs - b_tl_y
+end
+
+local function color_for_rank(rank, my_eval_white_pov, is_capture, my_side)
+    if rank == 1 then
+        if is_capture then return Color3.fromRGB(255, 110, 90) end
+        local my_eval = (my_side == "w") and my_eval_white_pov or -my_eval_white_pov
+        if my_eval > 250 then return Color3.fromRGB(120, 255, 130) end
+        if my_eval < -250 then return Color3.fromRGB(255, 120, 150) end
+        return Color3.fromRGB(255, 220, 60)
+    elseif rank == 2 then
+        return Color3.fromRGB(140, 190, 255)
+    else
+        return Color3.fromRGB(130, 130, 200)
+    end
+end
+
+local function draw_arrow_at(fx, fy, tx, ty, color, thick, rank)
+    local dx, dy = tx - fx, ty - fy
+    local len = sqrt(dx*dx + dy*dy)
+    if len < 2 then return end
+    local ux, uy = dx / len, dy / len
+    local head_len = thick * 3.2
+    local end_x = tx - ux * head_len * 0.85
+    local end_y = ty - uy * head_len * 0.85
+    local glow = Color3.new(color.R * 0.7, color.G * 0.6, color.B * 0.4)
+    local z = 5000 + (10 - rank) * 3
+
+    draw_line_pooled(fx, fy, end_x, end_y, floor(thick * 1.8), glow, z, 0.65)
+    draw_line_pooled(fx, fy, end_x, end_y, thick, color, z + 2, 0.05)
+
+    local base_ang = atan2(uy, ux)
+    local wing = math.rad(40)
+    local w1x = end_x + math.cos(base_ang + math.pi + wing) * head_len
+    local w1y = end_y + math.sin(base_ang + math.pi + wing) * head_len
+    local w2x = end_x + math.cos(base_ang + math.pi - wing) * head_len
+    local w2y = end_y + math.sin(base_ang + math.pi - wing) * head_len
+
+    draw_line_pooled(end_x, end_y, w1x, w1y, floor(thick * 1.8), glow, z, 0.65)
+    draw_line_pooled(end_x, end_y, w1x, w1y, thick, color, z + 2, 0.05)
+    draw_line_pooled(end_x, end_y, w2x, w2y, floor(thick * 1.8), glow, z, 0.65)
+    draw_line_pooled(end_x, end_y, w2x, w2y, thick, color, z + 2, 0.05)
+end
+
+local function show_arrows(results, record_history)
+    if not CONFIG.show_hint then return end
+    local board = get_board()
+    if not board then return end
+
+    local sig = 0
+    for i, r in ipairs(results) do
+        if r and r.from_idx and r.to_idx then
+            sig = (sig * 31 + r.from_idx * 7 + r.to_idx * 13 + i * 17) % 2147483647
+        end
+    end
+    if sig == STATE.last_arrow_sig and not record_history then return end
+    STATE.last_arrow_sig = sig
+    STATE.hint_sig = STATE.board_sig
+
+    ensure_arrow_pool()
+    reset_pool()
+
+    local my_side = STATE.my_side
+    for i, r in ipairs(results) do
+        if r and r.from_idx and r.to_idx then
+            local from_sq = IDX_TO_SQ[r.from_idx]
+            local to_sq = IDX_TO_SQ[r.to_idx]
+            if from_sq and to_sq then
+                local fx, fy = sq_center_in_board(from_sq, board)
+                local tx, ty = sq_center_in_board(to_sq, board)
+                if fx and tx then
+                    local is_cap = (STATE.board_array[r.to_idx] or 0) ~= 0
+                    local col = color_for_rank(i, r.score or 0, is_cap, my_side)
+                    local thick = i == 1 and CONFIG.arrow_thickness or floor(CONFIG.arrow_thickness * 0.72)
+                    draw_arrow_at(fx, fy, tx, ty, col, thick, i)
+                end
+            end
+        end
+    end
+
+    if record_history and results[1] and results[1].from_idx then
+        local r = results[1]
+        local from_sq = IDX_TO_SQ[r.from_idx]
+        local to_sq = IDX_TO_SQ[r.to_idx]
+        local last = STATE.hint_history[1]
+        if not last or last.from ~= from_sq or last.to ~= to_sq then
+            table.insert(STATE.hint_history, 1, {
+                from = from_sq, to = to_sq, eval = r.score or 0,
+                ts = now_s(), ply = STATE.ply or 0,
+            })
+            while #STATE.hint_history > 20 do table.remove(STATE.hint_history) end
+            STATE.dirty.arr = true
+        end
+    end
+end
+
+local function clear_hint()
+    reset_pool()
+    STATE.hint_sig = ""
+    STATE.last_arrow_sig = ""
+end
+
+-- =========================================================
+-- 14 HOOK (chain-safe, capture-only)
+-- =========================================================
+local function setup_hook()
+    local cb = RS:FindFirstChild("ChessBattle")
+    if not cb or type(hookmetamethod) ~= "function" then return end
+    if STATE.orig_namecall then return end
+    local old_hook
+    old_hook = hookmetamethod(game, "__namecall", function(self, ...)
+        if self == cb and getnamecallmethod() == "FireServer" then
+            local a1, a2, a3, a4, a5 = ...
+            if a1 == "move" then
+                if type(a2) == "number" then STATE.match_id = a2 end
+                if type(a3) == "number" then
+                    STATE.ply = a3
+                    if a4 == STATE.last_sent_from and a5 == STATE.last_sent_to then
+                        STATE.next_our_ply = a3 + 2
+                    else
+                        STATE.next_our_ply = a3 + 1
+                    end
+                    STATE.dirty.ovr = true
+                end
+            end
+            return old_hook(self, a1, a2, a3, a4, a5)
+        end
+        return old_hook(self, ...)
+    end)
+    STATE.orig_namecall = old_hook
+end
+
 local function do_move(from_sq, to_sq, silent)
-    if not cb_remote then return false end
+    local cb = RS:FindFirstChild("ChessBattle")
+    if not cb then return false end
     local mid = find_match_id()
     if not mid then
         if not silent then set_status("matchId not found") end
         return false
     end
     if from_sq == to_sq then return false end
-    local piece = STATE.board_map[from_sq]
-    if not piece then
+    local from_idx = SQ_TO_IDX[from_sq]
+    local to_idx = SQ_TO_IDX[to_sq]
+    if not from_idx or not to_idx then return false end
+    local piece = STATE.board_array[from_idx]
+    if not piece or piece == 0 then
         if not silent then set_status("Empty: " .. tostring(from_sq)) end
         return false
     end
     local my_white = (STATE.my_side == "w")
-    if (piece:match("%u") ~= nil) ~= my_white then
+    if (piece < 8) ~= my_white then
         if not silent then set_status("Not your piece") end
         return false
     end
@@ -1327,7 +1701,7 @@ local function do_move(from_sq, to_sq, silent)
     if from_sq == STATE.last_sent_from and to_sq == STATE.last_sent_to and (now_s() - STATE.last_sent_time) < 5 then
         return false
     end
-    pcall(function() cb_remote:FireServer("move", mid, next_ply, from_sq, to_sq) end)
+    pcall(function() cb:FireServer("move", mid, next_ply, from_sq, to_sq) end)
     STATE.last_sent_from = from_sq
     STATE.last_sent_to = to_sq
     STATE.last_sent_time = now_s()
@@ -1340,218 +1714,37 @@ local function do_move(from_sq, to_sq, silent)
 end
 
 -- =========================================================
--- COMPUTE (pcall-safe, cloud + local)
+-- 15 UI
 -- =========================================================
-local function filter_legal_results(state, results)
-    local legal_moves = gen_legal_moves(state)
-    local filtered = {}
-    for _, result in ipairs(results or {}) do
-        if result and result.move then
-            for _, legal in ipairs(legal_moves) do
-                if moves_match(result.move, legal) then
-                    filtered[#filtered + 1] = result
-                    break
-                end
-            end
-        end
+local function bind_tap(btn, cb)
+    local last_fire = 0
+    local function fire()
+        if now_s() - last_fire < 0.2 then return end
+        last_fire = now_s()
+        local ok, err = pcall(cb)
+        if not ok then set_status("err: " .. tostring(err):sub(1, 60)) end
     end
-    return filtered
+    btn.Activated:Connect(fire)
+    local down_pos, down_time, moved = nil, 0, false
+    btn.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+            down_pos = input.Position; down_time = now_s(); moved = false
+        end
+    end)
+    UIS.InputChanged:Connect(function(input)
+        if down_pos and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement) then
+            local d = input.Position - down_pos
+            if abs(d.X) > 18 or abs(d.Y) > 18 then moved = true end
+        end
+    end)
+    UIS.InputEnded:Connect(function(input)
+        if down_pos and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1) then
+            if not moved and (now_s() - down_time) < 1.5 then fire() end
+            down_pos = nil
+        end
+    end)
 end
 
-local function local_results_to_white_pov(state, results)
-    local sign = state.white_to_move and 1 or -1
-    local converted = {}
-    for i, item in ipairs(results or {}) do
-        converted[i] = {
-            idx = item.idx,
-            move = item.move,
-            score = (item.score or 0) * sign,
-        }
-    end
-    return converted
-end
-
-local function player_score_from_white_pov(score)
-    return STATE.my_side == "w" and score or -score
-end
-
-local function apply_cloud_result(cloud_entry, sig, state)
-    if not cloud_entry or not cloud_entry.results or sig ~= STATE.board_sig then return false end
-    local legal_results = filter_legal_results(state, cloud_entry.results)
-    if not legal_results[1] then return false end
-
-    STATE.last_cloud_applied_sig = sig
-    STATE.last_best = legal_results[1]
-    STATE.last_eval = legal_results[1].score
-    STATE.last_depth = cloud_entry.depth or 0
-    STATE.last_nodes = (cloud_entry.knodes or 0) * 1000
-    STATE.last_nps = 0
-    STATE.last_source = "cloud"
-    STATE.last_win_prob = 50 + 50 * math.tanh(player_score_from_white_pov(STATE.last_eval) / 400)
-    STATE.last_multipv = legal_results
-    if CONFIG.show_hint then pcall(show_arrows, legal_results, false) end
-    return true
-end
-
-local function is_move_legal(state, move)
-    if not move then return false end
-    for _, legal in ipairs(gen_legal_moves(state)) do
-        if moves_match(move, legal) then return true end
-    end
-    return false
-end
-
-local function compute_and_act_inner(auto_send)
-    scan_board_pieces()
-    STATE.my_side = detect_side()
-    STATE.turn_text_state = get_turn_text_state()
-    find_match_id()
-    STATE.phase = detect_phase()
-
-    if not CONFIG.engine_enabled or STATE.pieces_found < 2 then return end
-
-    local state = make_state_from_board()
-    local search_sig = STATE.board_sig
-    local t0 = now_s()
-
-    -- Never let a previous position's best move remain eligible for Auto Play.
-    STATE.last_best = nil
-    STATE.last_multipv = {}
-    STATE.last_eval = 0
-    STATE.last_nodes = 0
-    STATE.last_nps = 0
-    STATE.last_source = "none"
-    STATE.last_cloud_applied_sig = ""
-    STATE.cloud_result = nil
-    STATE.cloud_result_sig = nil
-    STATE.cloud_done_sig = nil
-
-    local fen = state_to_fen(state)
-    local fen_valid = validate_fen(fen) and check_kings(state)
-    local cloud_started = false
-    if CONFIG.cloud_enabled and fen_valid then
-        cloud_started = true
-        STATE.cloud_pending_sig = search_sig
-        task.spawn(function()
-            if STATE.cloud_inflight then
-                STATE.cloud_fail_count = STATE.cloud_fail_count + 1
-            else
-                STATE.cloud_inflight = true
-                pcall(request_cloud_eval, fen, CONFIG.cloud_multipv, search_sig, CONFIG.cloud_timeout_ms)
-                STATE.cloud_inflight = false
-            end
-            if STATE.board_sig == search_sig then STATE.cloud_done_sig = search_sig end
-        end)
-
-        -- Cloud is checked first. Run local search only when cache miss / timeout occurs.
-        local cloud_deadline = now_s() + (CONFIG.cloud_timeout_ms / 1000)
-        while now_s() < cloud_deadline do
-            if STATE.board_sig ~= search_sig then set_status("Board changed"); return end
-            if STATE.cloud_result and STATE.cloud_result_sig == search_sig then break end
-            if STATE.cloud_done_sig == search_sig then break end
-            task.wait(0.04)
-        end
-    end
-
-    local used_cloud = false
-    if STATE.cloud_result and STATE.cloud_result_sig == search_sig then
-        used_cloud = apply_cloud_result(STATE.cloud_result, search_sig, state)
-    end
-
-    local local_results, local_score, local_depth, local_nodes, local_elapsed = {}, 0, 0, 0, 0
-    if not used_cloud and CONFIG.local_fallback then
-        local use_depth = math.max(1, tonumber(CONFIG.depth) or 4)
-        local use_time = math.max(100, tonumber(CONFIG.time_ms) or 700)
-        if STATE.pieces_found >= 16 and STATE.pieces_found <= 24 then
-            use_depth = math.max(use_depth, 5)
-            use_time = math.max(use_time, 900)
-        end
-
-        search_stop_on_cloud_sig = cloud_started and search_sig or nil
-        local function on_local_progress(res, sc, d)
-            if STATE.last_cloud_applied_sig == search_sig or STATE.board_sig ~= search_sig then return end
-            if not res[1] then return end
-            local display_results = local_results_to_white_pov(state, res)
-            local white_score = state.white_to_move and sc or -sc
-            STATE.last_best = display_results[1]
-            STATE.last_eval = white_score
-            STATE.last_depth = d
-            STATE.last_source = "local"
-            STATE.last_win_prob = 50 + 50 * math.tanh(player_score_from_white_pov(white_score) / 400)
-            STATE.last_multipv = display_results
-            if CONFIG.show_hint then pcall(show_arrows, display_results, false) end
-        end
-
-        local _, results, score, depth, nodes, search_elapsed = run_engine_search(
-            state, use_depth, use_time, math.clamp(tonumber(CONFIG.multipv) or 1, 1, 5), on_local_progress
-        )
-        search_stop_on_cloud_sig = nil
-        local_results, local_score, local_depth, local_nodes, local_elapsed = results or {}, score or 0, depth or 0, nodes or 0, search_elapsed or 0
-    end
-
-    if STATE.board_sig ~= search_sig then set_status("Board changed"); return end
-
-    -- A cloud response may have arrived while local fallback was running.
-    if not used_cloud and STATE.cloud_result and STATE.cloud_result_sig == search_sig then
-        used_cloud = apply_cloud_result(STATE.cloud_result, search_sig, state)
-    end
-
-    if not used_cloud and local_results[1] then
-        local_results = filter_legal_results(state, local_results)
-        local_results = local_results_to_white_pov(state, local_results)
-        if local_results[1] then
-            STATE.last_best = local_results[1]
-            STATE.last_eval = local_results[1].score
-            STATE.last_depth = local_depth
-            STATE.last_nodes = local_nodes
-            STATE.last_source = "local"
-            STATE.last_win_prob = 50 + 50 * math.tanh(player_score_from_white_pov(STATE.last_eval) / 400)
-            STATE.last_multipv = local_results
-            STATE.last_nps = local_nodes > 0 and math.floor(local_nodes / math.max(0.05, local_elapsed)) or 0
-            if CONFIG.show_hint then pcall(show_arrows, local_results, true) end
-        end
-    end
-
-    local elapsed = now_s() - t0
-    STATE.last_engine_time = elapsed
-
-    if STATE.last_best and STATE.last_best.move and is_move_legal(state, STATE.last_best.move) then
-        local from_sq = xy_to_sq(STATE.last_best.move.fx, STATE.last_best.move.fy)
-        local to_sq = xy_to_sq(STATE.last_best.move.tx, STATE.last_best.move.ty)
-        if from_sq and to_sq then
-            set_status(string.format("%s: %s→%s d%d eval %.2f (%.0fms)",
-                used_cloud and "CLOUD" or "LOCAL", from_sq, to_sq,
-                STATE.last_depth, STATE.last_eval / 100, elapsed * 1000))
-            table.insert(STATE.eval_history, STATE.last_eval)
-            while #STATE.eval_history > 60 do table.remove(STATE.eval_history, 1) end
-            if auto_send then
-                do_move(from_sq, to_sq, false)
-                STATE.cooldown_until = now_s() + CONFIG.delay_between_moves
-            end
-        end
-    else
-        STATE.last_best = nil
-        if CONFIG.cloud_enabled and not CONFIG.local_fallback then
-            set_status("No cloud line for this position; local fallback disabled")
-        elseif not used_cloud then
-            set_status("No legal engine result for current position")
-        end
-    end
-end
-
-local function compute_and_act(auto_send)
-    if STATE.busy then return end
-    STATE.busy = true
-    STATE.engine_thinking = true
-    local ok, err = pcall(compute_and_act_inner, auto_send)
-    if not ok then set_status("err: " .. tostring(err):sub(1, 60)) end
-    STATE.engine_thinking = false
-    STATE.busy = false
-end
-
--- =========================================================
--- UI (compact, pcall-safe)
--- =========================================================
 local function make_drag(frame, handle)
     local dragging, start_pos, frame_pos, moved = false, nil, nil, false
     handle.InputBegan:Connect(function(input)
@@ -1563,7 +1756,7 @@ local function make_drag(frame, handle)
         if not dragging then return end
         if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
             local d = input.Position - start_pos
-            if math.abs(d.X) > 8 or math.abs(d.Y) > 8 then moved = true end
+            if abs(d.X) > 8 or abs(d.Y) > 8 then moved = true end
             if moved and frame_pos then
                 frame.Position = UDim2.new(frame_pos.X.Scale, frame_pos.X.Offset + d.X, frame_pos.Y.Scale, frame_pos.Y.Offset + d.Y)
             end
@@ -1582,22 +1775,12 @@ local function make_drag(frame, handle)
     end)
 end
 
-local function bind_tap(btn, cb)
-    local last_fire = 0
-    btn.Activated:Connect(function()
-        if now_s() - last_fire < 0.2 then return end
-        last_fire = now_s()
-        local ok, err = pcall(cb)
-        if not ok then set_status("err: " .. tostring(err):sub(1, 50)) end
-    end)
-end
-
 local function add_btn(parent, order, text, bg, cb, height)
     local btn = Instance.new("TextButton")
     btn.Size = UDim2.new(1, 0, 0, height or 40)
     btn.BackgroundColor3 = bg
     btn.Text = text
-    btn.TextColor3 = Color3.fromRGB(255,255,255)
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
     btn.TextSize = 13
     btn.Font = Enum.Font.GothamBold
     btn.AutoButtonColor = false
@@ -1653,7 +1836,7 @@ local function add_slider(parent, order, label_text, min_v, max_v, init_v, is_in
     val_lbl.Size = UDim2.new(0, 70, 0, 20)
     val_lbl.Position = UDim2.new(1, -78, 0, 2)
     val_lbl.BackgroundTransparency = 1
-    val_lbl.Text = is_int and tostring(math.floor(init_v)) or string.format("%.2f", init_v)
+    val_lbl.Text = is_int and tostring(floor(init_v)) or string.format("%.2f", init_v)
     val_lbl.TextColor3 = Color3.fromRGB(160, 200, 255)
     val_lbl.TextSize = 12
     val_lbl.Font = Enum.Font.Code
@@ -1670,7 +1853,7 @@ local function add_slider(parent, order, label_text, min_v, max_v, init_v, is_in
     local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(1, 0); bc.Parent = bar
     local fill = Instance.new("Frame")
     local init_alpha = (init_v - min_v) / (max_v - min_v)
-    fill.Size = UDim2.new(math.clamp(init_alpha, 0, 1), 0, 1, 0)
+    fill.Size = UDim2.new(clamp(init_alpha, 0, 1), 0, 1, 0)
     fill.BackgroundColor3 = Color3.fromRGB(90, 150, 240)
     fill.BorderSizePixel = 0
     fill.Parent = bar
@@ -1679,9 +1862,9 @@ local function add_slider(parent, order, label_text, min_v, max_v, init_v, is_in
     local function update(x)
         local ax, aw = bar.AbsolutePosition.X, bar.AbsoluteSize.X
         if aw <= 0 then return end
-        local alpha = math.clamp((x - ax) / aw, 0, 1)
+        local alpha = clamp((x - ax) / aw, 0, 1)
         local v = min_v + (max_v - min_v) * alpha
-        if is_int then v = math.floor(v + 0.5) end
+        if is_int then v = floor(v + 0.5) end
         fill.Size = UDim2.new(alpha, 0, 1, 0)
         if is_int then val_lbl.Text = tostring(v) else val_lbl.Text = string.format("%.2f", v) end
         cb(v)
@@ -1750,12 +1933,14 @@ local function add_toggle(parent, order, label_text, init_val, cb)
     return row
 end
 
+local build_tab_content
+
 local function build_ui()
     local pg = lp:WaitForChild("PlayerGui")
-    local old = pg:FindFirstChild("VonChessUI")
+    local old = pg:FindFirstChild("Von16UI")
     if old then old:Destroy() end
     local gui = Instance.new("ScreenGui")
-    gui.Name = "VonChessUI"
+    gui.Name = "Von16UI"
     gui.IgnoreGuiInset = true
     gui.ResetOnSpawn = false
     gui.DisplayOrder = 999
@@ -1819,7 +2004,7 @@ local function build_ui()
     close_btn.Position = UDim2.new(1, -36, 0.5, -13)
     close_btn.BackgroundColor3 = Color3.fromRGB(55, 58, 78)
     close_btn.Text = "−"
-    close_btn.TextColor3 = Color3.fromRGB(255,255,255)
+    close_btn.TextColor3 = Color3.fromRGB(255, 255, 255)
     close_btn.TextSize = 18
     close_btn.Font = Enum.Font.GothamBold
     close_btn.Active = true
@@ -1844,6 +2029,7 @@ local function build_ui()
     }
     STATE.ui.tab_buttons = {}
     STATE.ui.tab_contents = {}
+    STATE.ui.tab_built = {}
     local tab_width = (320 - 16 - 16) / 6
     for i, t in ipairs(TABS) do
         local tb = Instance.new("TextButton")
@@ -1871,9 +2057,9 @@ local function build_ui()
     content_area.Parent = panel
     STATE.ui.content_area = content_area
 
-    local function make_tab_content(tab_id)
+    for _, t in ipairs(TABS) do
         local sf = Instance.new("ScrollingFrame")
-        sf.Name = "Tab_" .. tab_id
+        sf.Name = "Tab_" .. t.id
         sf.Size = UDim2.new(1, 0, 1, 0)
         sf.BackgroundTransparency = 1
         sf.BorderSizePixel = 0
@@ -1884,93 +2070,98 @@ local function build_ui()
         sf.ScrollingEnabled = true
         sf.Active = true
         sf.ZIndex = 12
-        sf.Visible = (tab_id == CONFIG.active_tab)
+        sf.Visible = (t.id == CONFIG.active_tab)
         sf.Parent = content_area
         local l = Instance.new("UIListLayout"); l.Padding = UDim.new(0, 5); l.SortOrder = Enum.SortOrder.LayoutOrder; l.Parent = sf
         local p = Instance.new("UIPadding"); p.PaddingTop = UDim.new(0, 4); p.PaddingBottom = UDim.new(0, 6); p.Parent = sf
-        STATE.ui.tab_contents[tab_id] = sf
-        return sf
+        STATE.ui.tab_contents[t.id] = sf
+    end
+
+    build_tab_content = function(tab_id)
+        if STATE.ui.tab_built[tab_id] then return end
+        STATE.ui.tab_built[tab_id] = true
+        local sf = STATE.ui.tab_contents[tab_id]
+        if tab_id == "OVR" then
+            STATE.ui.ovr_status = add_label(sf, 1, "—", Color3.fromRGB(180, 210, 255), 60, true)
+            STATE.ui.ovr_source = add_label(sf, 2, "ENGINE: —", Color3.fromRGB(255, 220, 100), 24, true)
+            STATE.ui.ovr_eval = add_label(sf, 3, "EVAL — · WIN —", Color3.fromRGB(255, 220, 100), 30, true)
+            STATE.ui.ovr_best = add_label(sf, 4, "Best: —", Color3.fromRGB(120, 255, 130), 26, true)
+            STATE.ui.ovr_match = add_label(sf, 5, "Match: ? · Side: ?", Color3.fromRGB(160, 180, 210), 24, true)
+            STATE.ui.ovr_phase = add_label(sf, 6, "Phase: ? · Castling: —", Color3.fromRGB(160, 180, 210), 24, true)
+            add_toggle(sf, 10, "Auto Play", CONFIG.auto_play, function(v)
+                CONFIG.auto_play = v
+                if v then STATE.cooldown_until = 0; STATE.waiting_reflect = false; STATE.hint_sig = ""; STATE.last_arrow_sig = "" end
+            end)
+            add_btn(sf, 11, "Scan + Analyze Now", Color3.fromRGB(80, 130, 220), function()
+                STATE.cooldown_until = 0; STATE.waiting_reflect = false; STATE.hint_sig = ""; STATE.last_arrow_sig = ""
+                task.spawn(function() compute_and_act(CONFIG.auto_play) end)
+            end)
+            add_toggle(sf, 12, "Show Hints", CONFIG.show_hint, function(v)
+                CONFIG.show_hint = v
+                if not v then clear_hint() end
+            end)
+        elseif tab_id == "ENG" then
+            STATE.ui.eng_status = add_label(sf, 1, "Engine: idle", Color3.fromRGB(180, 210, 255), 24, true)
+            STATE.ui.eng_cloud = add_label(sf, 2, "☁ Cloud: —", Color3.fromRGB(120, 220, 255), 80, true)
+            STATE.ui.eng_local = add_label(sf, 3, "♞ Local: —", Color3.fromRGB(180, 210, 240), 80, true)
+            add_toggle(sf, 10, "Cloud Engine (Lichess)", CONFIG.cloud_enabled, function(v) CONFIG.cloud_enabled = v end)
+            add_toggle(sf, 11, "Local Fallback", CONFIG.local_fallback, function(v) CONFIG.local_fallback = v end)
+            add_slider(sf, 12, "Local Depth", 1, 6, CONFIG.depth, true, function(v) CONFIG.depth = v end)
+            add_slider(sf, 13, "Local Time (ms)", 100, 2000, CONFIG.time_ms, true, function(v) CONFIG.time_ms = v end)
+            add_slider(sf, 14, "MultiPV", 1, 5, CONFIG.multipv, true, function(v) CONFIG.multipv = v end)
+            add_slider(sf, 15, "Cloud Timeout (ms)", 300, 4000, CONFIG.cloud_timeout_ms, true, function(v) CONFIG.cloud_timeout_ms = v end)
+            add_slider(sf, 16, "Quiescence Max", 1, 6, CONFIG.quiescence_max, true, function(v) CONFIG.quiescence_max = v end)
+        elseif tab_id == "ARR" then
+            add_toggle(sf, 1, "Show Hints", CONFIG.show_hint, function(v)
+                CONFIG.show_hint = v
+                if not v then clear_hint() end
+            end)
+            add_slider(sf, 2, "Thickness", 3, 15, CONFIG.arrow_thickness, true, function(v) CONFIG.arrow_thickness = v; STATE.last_arrow_sig = "" end)
+            add_btn(sf, 3, "Clear Arrows", Color3.fromRGB(140, 100, 100), function() clear_hint() end)
+            STATE.ui.arr_hist = add_label(sf, 4, "History: —", Color3.fromRGB(180, 210, 255), 100, true)
+        elseif tab_id == "GM" then
+            STATE.ui.gm_name = add_label(sf, 1, "Profile: —", Color3.fromRGB(255, 220, 100), 26, true)
+            STATE.ui.gm_style = add_label(sf, 2, "Style: — · Personality: —", Color3.fromRGB(180, 210, 255), 24, true)
+            local order = { "universal", "positional", "tactical", "attacking", "defensive", "endgame", "creative" }
+            STATE.ui.gm_profile_btns = {}
+            for i, pid in ipairs(order) do
+                local prof = PROFILES[pid]
+                local btn = add_btn(sf, 20 + i, "▸ " .. prof.name, Color3.fromRGB(60, 80, 130), function()
+                    CONFIG.profile = pid; save_config()
+                    if STATE.ui.gm_name then STATE.ui.gm_name.Text = "Profile: " .. prof.name end
+                    if STATE.ui.gm_style then STATE.ui.gm_style.Text = "Style: " .. prof.style .. " · Personality: " .. prof.personality end
+                    for other_id, other_btn in pairs(STATE.ui.gm_profile_btns) do
+                        other_btn.BackgroundColor3 = other_id == pid and Color3.fromRGB(90, 130, 220) or Color3.fromRGB(60, 80, 130)
+                    end
+                end, 34)
+                STATE.ui.gm_profile_btns[pid] = btn
+                if pid == CONFIG.profile then btn.BackgroundColor3 = Color3.fromRGB(90, 130, 220) end
+            end
+            local prof = current_profile()
+            if STATE.ui.gm_name then STATE.ui.gm_name.Text = "Profile: " .. prof.name end
+            if STATE.ui.gm_style then STATE.ui.gm_style.Text = "Style: " .. prof.style .. " · Personality: " .. prof.personality end
+        elseif tab_id == "HIS" then
+            STATE.ui.his_eval = add_label(sf, 1, "Eval history: —", Color3.fromRGB(180, 210, 255), 80, true)
+        elseif tab_id == "SYS" then
+            STATE.ui.sys_perf = add_label(sf, 1, "FPS: —", Color3.fromRGB(180, 210, 255), 100, true)
+            STATE.ui.sys_cloud = add_label(sf, 2, "Cloud: —", Color3.fromRGB(180, 210, 255), 80, true)
+            STATE.ui.sys_status = add_label(sf, 3, "Status: —", Color3.fromRGB(180, 210, 255), 40, true)
+        end
     end
 
     for _, t in ipairs(TABS) do
-        make_tab_content(t.id)
         bind_tap(STATE.ui.tab_buttons[t.id], function()
             for id, tb in pairs(STATE.ui.tab_buttons) do
                 tb.BackgroundColor3 = id == t.id and Color3.fromRGB(90, 130, 220) or Color3.fromRGB(40, 44, 58)
             end
             for id, c in pairs(STATE.ui.tab_contents) do c.Visible = (id == t.id) end
             CONFIG.active_tab = t.id; save_config()
+            build_tab_content(t.id)
+            STATE.dirty[id] = true
         end)
     end
 
-    local ovr = STATE.ui.tab_contents.OVR
-    STATE.ui.ovr_status = add_label(ovr, 1, "—", Color3.fromRGB(180, 210, 255), 60, true)
-    STATE.ui.ovr_source = add_label(ovr, 2, "ENGINE: —", Color3.fromRGB(255, 220, 100), 24, true)
-    STATE.ui.ovr_eval = add_label(ovr, 3, "EVAL — · WIN —", Color3.fromRGB(255, 220, 100), 30, true)
-    STATE.ui.ovr_best = add_label(ovr, 4, "Best: —", Color3.fromRGB(120, 255, 130), 26, true)
-    STATE.ui.ovr_match = add_label(ovr, 5, "Match: ? · Side: ?", Color3.fromRGB(160, 180, 210), 24, true)
-    STATE.ui.ovr_phase = add_label(ovr, 6, "Phase: ? · Castling: —", Color3.fromRGB(160, 180, 210), 24, true)
-    add_toggle(ovr, 10, "Auto Play", CONFIG.auto_play, function(v)
-        CONFIG.auto_play = v
-        if v then STATE.cooldown_until = 0; STATE.waiting_reflect = false; STATE.hint_sig = ""; last_arrow_sig = "" end
-    end)
-    add_btn(ovr, 11, "Scan + Analyze Now", Color3.fromRGB(80, 130, 220), function()
-        STATE.cooldown_until = 0; STATE.waiting_reflect = false; STATE.hint_sig = ""; last_arrow_sig = ""
-        task.spawn(function() compute_and_act(CONFIG.auto_play) end)
-    end)
-    add_toggle(ovr, 12, "Show Hints", CONFIG.show_hint, function(v)
-        CONFIG.show_hint = v
-        if not v then clear_hint(); STATE.hint_sig = ""; last_arrow_sig = "" end
-    end)
-
-    local eng = STATE.ui.tab_contents.ENG
-    STATE.ui.eng_status = add_label(eng, 1, "Engine: idle", Color3.fromRGB(180, 210, 255), 24, true)
-    STATE.ui.eng_cloud = add_label(eng, 2, "☁ Cloud: —", Color3.fromRGB(120, 220, 255), 80, true)
-    STATE.ui.eng_local = add_label(eng, 3, "♞ Local: —", Color3.fromRGB(180, 210, 240), 80, true)
-    add_toggle(eng, 10, "Cloud Engine (Lichess)", CONFIG.cloud_enabled, function(v) CONFIG.cloud_enabled = v end)
-    add_toggle(eng, 11, "Local Fallback", CONFIG.local_fallback, function(v) CONFIG.local_fallback = v end)
-    add_slider(eng, 12, "Local Depth", 1, 5, CONFIG.depth, true, function(v) CONFIG.depth = v end)
-    add_slider(eng, 13, "Local Time (ms)", 100, 1500, CONFIG.time_ms, true, function(v) CONFIG.time_ms = v end)
-    add_slider(eng, 14, "MultiPV", 1, 5, CONFIG.multipv, true, function(v) CONFIG.multipv = v end)
-    add_slider(eng, 15, "Cloud Timeout (ms)", 300, 4000, CONFIG.cloud_timeout_ms, true, function(v) CONFIG.cloud_timeout_ms = v end)
-
-    local arr = STATE.ui.tab_contents.ARR
-    add_toggle(arr, 1, "Show Hints", CONFIG.show_hint, function(v)
-        CONFIG.show_hint = v
-        if not v then clear_hint(); STATE.hint_sig = ""; last_arrow_sig = "" end
-    end)
-    add_slider(arr, 2, "Thickness", 3, 15, CONFIG.arrow_thickness, true, function(v) CONFIG.arrow_thickness = v; last_arrow_sig = "" end)
-    add_btn(arr, 3, "Clear Arrows", Color3.fromRGB(140, 100, 100), function()
-        clear_hint(); STATE.hint_sig = ""; last_arrow_sig = ""
-    end)
-    STATE.ui.arr_hist = add_label(arr, 4, "History: —", Color3.fromRGB(180, 210, 255), 100, true)
-
-    local gm = STATE.ui.tab_contents.GM
-    STATE.ui.gm_name = add_label(gm, 1, "Profile: —", Color3.fromRGB(255, 220, 100), 26, true)
-    STATE.ui.gm_style = add_label(gm, 2, "Style: — · Personality: —", Color3.fromRGB(180, 210, 255), 24, true)
-    local profile_order = { "universal", "positional", "tactical", "attacking", "defensive", "endgame", "creative" }
-    STATE.ui.gm_profile_btns = {}
-    for i, pid in ipairs(profile_order) do
-        local prof = PROFILES[pid]
-        local btn = add_btn(gm, 20 + i, "▸ " .. prof.name, Color3.fromRGB(60, 80, 130), function()
-            CONFIG.profile = pid; save_config()
-            if STATE.ui.gm_name then STATE.ui.gm_name.Text = "Profile: " .. prof.name end
-            if STATE.ui.gm_style then STATE.ui.gm_style.Text = "Style: " .. prof.style .. " · Personality: " .. prof.personality end
-            for other_id, other_btn in pairs(STATE.ui.gm_profile_btns) do
-                other_btn.BackgroundColor3 = other_id == pid and Color3.fromRGB(90, 130, 220) or Color3.fromRGB(60, 80, 130)
-            end
-        end, 34)
-        STATE.ui.gm_profile_btns[pid] = btn
-        if pid == CONFIG.profile then btn.BackgroundColor3 = Color3.fromRGB(90, 130, 220) end
-    end
-
-    local his = STATE.ui.tab_contents.HIS
-    STATE.ui.his_eval = add_label(his, 1, "Eval history: —", Color3.fromRGB(180, 210, 255), 80, true)
-
-    local sys = STATE.ui.tab_contents.SYS
-    STATE.ui.sys_perf = add_label(sys, 1, "FPS: —", Color3.fromRGB(180, 210, 255), 100, true)
-    STATE.ui.sys_cloud = add_label(sys, 2, "Cloud: —", Color3.fromRGB(180, 210, 255), 80, true)
-    STATE.ui.sys_status = add_label(sys, 3, "Status: —", Color3.fromRGB(180, 210, 255), 40, true)
+    build_tab_content(CONFIG.active_tab)
 
     make_drag(panel, header)
     make_drag(toggle, toggle)
@@ -1979,148 +2170,295 @@ local function build_ui()
         CONFIG.panel_visible = panel.Visible
         save_config()
     end)
+end
 
-    if STATE.ui.gm_name then
-        local prof = current_profile()
-        STATE.ui.gm_name.Text = "Profile: " .. prof.name
-        STATE.ui.gm_style.Text = "Style: " .. prof.style .. " · Personality: " .. prof.personality
+-- =========================================================
+-- COMPUTE
+-- =========================================================
+local function apply_cloud_result(cloud_entry, sig)
+    if not cloud_entry or not cloud_entry.results or not cloud_entry.results[1] then return false end
+    if sig ~= STATE.board_sig then return false end
+    STATE.last_cloud_applied_sig = sig
+    STATE.last_best = cloud_entry.results[1]
+    STATE.last_eval = cloud_entry.eval
+    STATE.last_depth = cloud_entry.depth
+    STATE.last_nodes = cloud_entry.knodes * 1000
+    STATE.last_source = "cloud"
+    local my_eval = (STATE.my_side == "w") and cloud_entry.eval or -cloud_entry.eval
+    STATE.last_win_prob = 50 + 50 * tanh(my_eval / 400)
+    STATE.last_multipv = cloud_entry.results
+    STATE.dirty.ovr = true
+    STATE.dirty.eng = true
+    if CONFIG.show_hint then pcall(show_arrows, cloud_entry.results, false) end
+    return true
+end
+
+local function compute_and_act_inner(auto_send)
+    scan_board_pieces()
+    STATE.my_side = detect_side()
+    find_match_id()
+    update_castling_and_ep()
+    STATE.phase = detect_phase()
+
+    if not CONFIG.engine_enabled or STATE.pieces_found < 2 then return end
+
+    local st = make_chess_state_from_board()
+    local search_sig = STATE.board_sig
+    local t0 = now_s()
+
+    STATE.last_cloud_applied_sig = nil
+    STATE.cloud_result = nil
+    STATE.cloud_result_sig = nil
+
+    local fen = state_to_fen(st)
+    local cloud_started = false
+    if CONFIG.cloud_enabled and #fen > 10 then
+        cloud_started = true
+        STATE.cloud_pending_sig = search_sig
+        task.spawn(function() pcall(request_cloud_eval, fen, CONFIG.cloud_multipv) end)
+    end
+
+    local local_best, local_results, local_score, local_depth, local_nodes = nil, {}, 0, 0, 0
+    if CONFIG.local_fallback then
+        local use_depth = CONFIG.depth
+        local use_time = CONFIG.time_ms
+        if cloud_started and STATE.pieces_found >= 16 and STATE.pieces_found <= 24 then
+            use_depth = max(use_depth, 5)
+            use_time = max(use_time, 800)
+        end
+        local function on_local_progress(res, sc, d, nodes, elapsed)
+            if STATE.last_cloud_applied_sig == search_sig then return end
+            if STATE.board_sig ~= search_sig then return end
+            if not res[1] then return end
+            STATE.last_best = res[1]
+            STATE.last_eval = sc
+            STATE.last_depth = d
+            STATE.last_nodes = nodes
+            STATE.last_source = "local"
+            STATE.last_nps = nodes > 0 and floor(nodes / max(0.05, elapsed)) or 0
+            local my_eval = (STATE.my_side == "w") and sc or -sc
+            STATE.last_win_prob = 50 + 50 * tanh(my_eval / 400)
+            STATE.last_multipv = res
+            STATE.dirty.ovr = true
+            STATE.dirty.eng = true
+            if CONFIG.show_hint then pcall(show_arrows, res, false) end
+        end
+        local_best, local_results, local_score, local_depth, local_nodes = run_search(st, use_depth, use_time, CONFIG.multipv, on_local_progress)
+    end
+
+    if cloud_started then
+        local wait_until = now_s() + (CONFIG.cloud_timeout_ms / 1000)
+        while now_s() < wait_until do
+            if STATE.cloud_result and STATE.cloud_result_sig == search_sig then break end
+            task.wait(0.05)
+        end
+    end
+
+    local elapsed = now_s() - t0
+    if STATE.board_sig ~= search_sig then set_status("Board changed"); return end
+
+    local used_cloud = false
+    if STATE.cloud_result and STATE.cloud_result_sig == search_sig then
+        used_cloud = apply_cloud_result(STATE.cloud_result, search_sig)
+    end
+
+    if not used_cloud and local_results[1] then
+        STATE.last_best = local_results[1]
+        STATE.last_eval = local_score
+        STATE.last_depth = local_depth
+        STATE.last_nodes = local_nodes
+        STATE.last_source = "local"
+        local my_eval = (STATE.my_side == "w") and local_score or -local_score
+        STATE.last_win_prob = 50 + 50 * tanh(my_eval / 400)
+        STATE.last_multipv = local_results
+        STATE.last_nps = local_nodes > 0 and floor(local_nodes / max(0.05, elapsed)) or 0
+        STATE.dirty.ovr = true
+        STATE.dirty.eng = true
+        if CONFIG.show_hint then pcall(show_arrows, local_results, true) end
+    end
+
+    if STATE.last_best and STATE.last_best.from_idx then
+        local from_sq = IDX_TO_SQ[STATE.last_best.from_idx]
+        local to_sq = IDX_TO_SQ[STATE.last_best.to_idx]
+        if from_sq and to_sq then
+            set_status(string.format("%s: %s→%s d%d eval %+.2f (%.0fms)",
+                used_cloud and "CLOUD" or "LOCAL", from_sq, to_sq,
+                STATE.last_depth, STATE.last_eval / 100, elapsed * 1000))
+            table.insert(STATE.eval_history, STATE.last_eval)
+            while #STATE.eval_history > 60 do table.remove(STATE.eval_history, 1) end
+            STATE.dirty.his = true
+            if auto_send then
+                do_move(from_sq, to_sq, false)
+                STATE.cooldown_until = now_s() + CONFIG.delay_between_moves
+            end
+        end
+    end
+    STATE.last_engine_time = elapsed
+end
+
+local function compute_and_act(auto_send)
+    if STATE.busy then return end
+    STATE.busy = true
+    STATE.engine_thinking = true
+    STATE.dirty.eng = true
+    local ok, err = xpcall(function()
+        compute_and_act_inner(auto_send)
+    end, function(e)
+        return debug.traceback(e, 2)
+    end)
+    if not ok then set_status("err: " .. tostring(err):sub(1, 80)) end
+    STATE.engine_thinking = false
+    STATE.busy = false
+    STATE.dirty.eng = true
+end
+
+-- =========================================================
+-- UI UPDATE (dirty-flag, throttled)
+-- =========================================================
+local function update_ui_tab(tab_id)
+    local ui = STATE.ui
+    if tab_id == "OVR" and ui.ovr_status then
+        ui.ovr_status.Text = string.format("match: %s · ply: %s · pieces: %d\n%s",
+            tostring(STATE.match_id or "?"), tostring(STATE.ply or "?"),
+            STATE.pieces_found, STATE.status_text)
+        local src_label = STATE.last_source == "cloud" and "☁ Stockfish (cloud)"
+            or STATE.last_source == "local" and "♞ Local Lua" or "—"
+        ui.ovr_source.Text = "ENGINE: " .. src_label
+        ui.ovr_eval.Text = string.format("EVAL %+.2f · WIN %.0f%%", STATE.last_eval / 100, STATE.last_win_prob)
+        if STATE.last_best and STATE.last_best.from_idx then
+            local f = IDX_TO_SQ[STATE.last_best.from_idx]
+            local t = IDX_TO_SQ[STATE.last_best.to_idx]
+            ui.ovr_best.Text = string.format("Best: %s→%s (%+.2f)", tostring(f), tostring(t), (STATE.last_best.score or 0) / 100)
+        end
+        ui.ovr_match.Text = string.format("Match: %s · Side: %s",
+            tostring(STATE.match_id or "?"), STATE.my_side == "w" and "WHITE" or "BLACK")
+        local cast_str = ""
+        if STATE.castling.wk then cast_str = cast_str .. "K" end
+        if STATE.castling.wq then cast_str = cast_str .. "Q" end
+        if STATE.castling.bk then cast_str = cast_str .. "k" end
+        if STATE.castling.bq then cast_str = cast_str .. "q" end
+        if cast_str == "" then cast_str = "-" end
+        local ep_str = STATE.ep_square and IDX_TO_SQ[(STATE.ep_square[2] - 1) * 8 + (STATE.ep_square[1] - 1)] or "-"
+        ui.ovr_phase.Text = string.format("Phase: %s · Castling: %s · EP: %s", STATE.phase, cast_str, ep_str or "-")
+    elseif tab_id == "ENG" and ui.eng_status then
+        ui.eng_status.Text = STATE.engine_thinking and "Engine: thinking..." or ("Engine: " .. (CONFIG.engine_enabled and "idle" or "OFF"))
+        local cloud_ok = STATE.last_source == "cloud"
+        local cloud_icon = cloud_ok and "☁ ACTIVE" or (CONFIG.cloud_enabled and "☁ standby" or "☁ OFF")
+        ui.eng_cloud.Text = table.concat({
+            cloud_icon,
+            string.format("eval: %+.2f  depth: %d  knodes: %d", STATE.last_eval / 100, STATE.last_depth, floor(STATE.last_nodes / 1000)),
+            string.format("lat: %.0fms", STATE.cloud_last_latency_ms),
+        }, "\n")
+        local local_ok = STATE.last_source == "local"
+        ui.eng_local.Text = table.concat({
+            local_ok and "♞ ACTIVE" or "♞ standby",
+            string.format("eval: %+.2f  depth: %d", STATE.last_eval / 100, STATE.last_depth),
+            string.format("nodes: %d  nps: %d  time: %dms", STATE.last_nodes, STATE.last_nps, floor(STATE.last_engine_time * 1000)),
+        }, "\n")
+    elseif tab_id == "ARR" and ui.arr_hist then
+        local lines = {}
+        for i = 1, min(#STATE.hint_history, 8) do
+            local h = STATE.hint_history[i]
+            lines[#lines + 1] = string.format("%s→%s  %+.2f  ply%d", h.from, h.to, h.eval / 100, h.ply or 0)
+        end
+        if #lines == 0 then lines[1] = "—" end
+        ui.arr_hist.Text = "History:\n" .. table.concat(lines, "\n")
+    elseif tab_id == "HIS" and ui.his_eval then
+        local lines = {}
+        for i = max(1, #STATE.eval_history - 15), #STATE.eval_history do
+            lines[#lines + 1] = string.format("%+.2f", STATE.eval_history[i] / 100)
+        end
+        if #lines == 0 then lines[1] = "—" end
+        ui.his_eval.Text = "Eval history: " .. table.concat(lines, " ")
+    elseif tab_id == "SYS" and ui.sys_perf then
+        ui.sys_perf.Text = string.format("FPS: %d\nScan: %.1fms\nEngine time: %.0fms\nNPS: %d\nPieces: %d\nDepth: %d\nSource: %s",
+            STATE.fps, STATE.scan_time_ms, STATE.last_engine_time * 1000, STATE.last_nps,
+            STATE.pieces_found, STATE.last_depth, STATE.last_source)
+        ui.sys_cloud.Text = string.format("Cloud reqs: %d\nHits: %d\nFails: %d\nLast lat: %.0fms",
+            STATE.cloud_req_count, STATE.cloud_hit_count, STATE.cloud_fail_count, STATE.cloud_last_latency_ms)
+        ui.sys_status.Text = "Status: " .. STATE.status_text
     end
 end
 
-task.spawn(function()
-    local ok, err = pcall(build_ui)
-    if not ok then print("[VON16] UI err:", err) end
-end)
+local function flush_ui()
+    local active = CONFIG.active_tab
+    if not STATE.ui.tab_built[active] then return end
+    if STATE.dirty[active] then
+        pcall(update_ui_tab, active)
+        STATE.dirty[active] = false
+    end
+end
 
 -- =========================================================
--- MAIN LOOP
+-- 16 LOOP + API + UNLOAD
 -- =========================================================
+task.spawn(function()
+    local ok, err = pcall(build_ui)
+    if not ok then print("[V16] UI err:", err) end
+end)
+
+pcall(setup_hook)
+
 local scan_acc = 0
+local turn_acc = 0
+local ui_acc = 0
+local match_end_acc = 0
+local cloud_apply_acc = 0
 local fps_frames = 0
 local fps_acc = 0
-local ui_acc = 0
 
 local conn = RunService.Heartbeat:Connect(function(dt)
     fps_frames = fps_frames + 1
     fps_acc = fps_acc + dt
-    ui_acc = ui_acc + dt
     if fps_acc >= 1 then
-        STATE.fps = math.floor(fps_frames / fps_acc)
+        STATE.fps = floor(fps_frames / fps_acc)
         fps_frames = 0; fps_acc = 0
+        STATE.dirty.sys = true
     end
 
     scan_acc = scan_acc + dt
-    if scan_acc >= 0.3 then
+    if scan_acc >= 0.5 then
         scan_acc = 0
         pcall(scan_board_pieces)
         STATE.my_side = detect_side()
-        STATE.turn_text_state = get_turn_text_state()
         find_match_id()
+        update_castling_and_ep()
         STATE.phase = detect_phase()
     end
 
-    if STATE.cloud_result and STATE.cloud_result_sig and STATE.cloud_result_sig == STATE.board_sig
-       and STATE.last_cloud_applied_sig ~= STATE.board_sig then
-        local live_state = make_state_from_board()
-        pcall(apply_cloud_result, STATE.cloud_result, STATE.board_sig, live_state)
+    turn_acc = turn_acc + dt
+    if turn_acc >= 0.2 then
+        turn_acc = 0
+        -- turn detect only updates STATE, main auto-play triggers below
     end
 
-    if STATE.hint_sig ~= "" and STATE.board_sig ~= STATE.hint_sig then
-        clear_hint()
-        STATE.hint_sig = ""
-        last_arrow_sig = ""
-    end
-
-    if ui_acc >= 0.15 then
+    ui_acc = ui_acc + dt
+    if ui_acc >= 0.25 then
         ui_acc = 0
-        local ui = STATE.ui
-        if ui.ovr_status then
-            local turn = update_turn_flags()
-            pcall(function()
-                ui.ovr_status.Text = string.format("match: %s · ply: %s · pieces: %d\n%s",
-                    tostring(STATE.match_id or "?"), tostring(STATE.ply or "?"),
-                    STATE.pieces_found, STATE.status_text)
-                local src_label = STATE.last_source == "cloud" and "☁ Stockfish (cloud)"
-                    or STATE.last_source == "local" and "♞ Local Lua" or "—"
-                ui.ovr_source.Text = "ENGINE: " .. src_label
-                ui.ovr_eval.Text = string.format("EVAL %+.2f · WIN %.0f%%", STATE.last_eval / 100, STATE.last_win_prob)
-                if STATE.last_best and STATE.last_best.move then
-                    local f = xy_to_sq(STATE.last_best.move.fx, STATE.last_best.move.fy)
-                    local t = xy_to_sq(STATE.last_best.move.tx, STATE.last_best.move.ty)
-                    ui.ovr_best.Text = string.format("Best: %s→%s (%+.2f)", tostring(f), tostring(t), STATE.last_best.score / 100)
-                else
-                    ui.ovr_best.Text = "Best: —"
-                end
-                ui.ovr_match.Text = string.format("Match: %s · Side: %s",
-                    tostring(STATE.match_id or "?"), STATE.my_side == "w" and "WHITE" or "BLACK")
-                local cast_str = ""
-                if STATE.castling.wk then cast_str = cast_str .. "K" end
-                if STATE.castling.wq then cast_str = cast_str .. "Q" end
-                if STATE.castling.bk then cast_str = cast_str .. "k" end
-                if STATE.castling.bq then cast_str = cast_str .. "q" end
-                if cast_str == "" then cast_str = "-" end
-                local ep_str = STATE.ep_square and (xy_to_sq(STATE.ep_square[1], STATE.ep_square[2]) or "-") or "-"
-                ui.ovr_phase.Text = string.format("Phase: %s · Castling: %s · EP: %s",
-                    STATE.phase, cast_str, ep_str)
-            end)
-        end
+        flush_ui()
+    end
 
-        if ui.eng_status then
-            pcall(function()
-                ui.eng_status.Text = STATE.engine_thinking and "Engine: thinking..." or ("Engine: " .. (CONFIG.engine_enabled and "idle" or "OFF"))
-                local cloud_ok = STATE.last_source == "cloud"
-                local cloud_icon = cloud_ok and "☁ ACTIVE" or (CONFIG.cloud_enabled and "☁ standby" or "☁ OFF")
-                ui.eng_cloud.Text = table.concat({
-                    cloud_icon,
-                    string.format("eval: %+.2f  depth: %d  knodes: %d", STATE.last_eval / 100, STATE.last_depth, math.floor(STATE.last_nodes / 1000)),
-                    string.format("lat: %.0fms", STATE.cloud_last_latency_ms),
-                }, "\n")
-                local local_ok = STATE.last_source == "local"
-                ui.eng_local.Text = table.concat({
-                    local_ok and "♞ ACTIVE" or "♞ standby",
-                    string.format("eval: %+.2f  depth: %d", STATE.last_eval / 100, STATE.last_depth),
-                    string.format("nodes: %d  nps: %d  time: %dms", STATE.last_nodes, STATE.last_nps, math.floor(STATE.last_engine_time * 1000)),
-                }, "\n")
-            end)
+    cloud_apply_acc = cloud_apply_acc + dt
+    if cloud_apply_acc >= 0.1 then
+        cloud_apply_acc = 0
+        if STATE.cloud_result and STATE.cloud_result_sig and STATE.cloud_result_sig == STATE.board_sig
+           and STATE.last_cloud_applied_sig ~= STATE.board_sig then
+            pcall(apply_cloud_result, STATE.cloud_result, STATE.board_sig)
         end
+    end
 
-        if ui.arr_hist then
-            pcall(function()
-                local lines = {}
-                for i = 1, math.min(#STATE.hint_history, 8) do
-                    local h = STATE.hint_history[i]
-                    lines[#lines + 1] = string.format("%s→%s  %+.2f  ply%d", h.from, h.to, h.eval / 100, h.ply or 0)
-                end
-                if #lines == 0 then lines[1] = "—" end
-                ui.arr_hist.Text = "History:\n" .. table.concat(lines, "\n")
-            end)
-        end
+    if STATE.hint_sig ~= 0 and STATE.board_sig ~= STATE.hint_sig then
+        clear_hint()
+    end
 
-        if ui.his_eval then
-            pcall(function()
-                local lines = {}
-                for i = math.max(1, #STATE.eval_history - 15), #STATE.eval_history do
-                    lines[#lines + 1] = string.format("%+.2f", STATE.eval_history[i] / 100)
-                end
-                if #lines == 0 then lines[1] = "—" end
-                ui.his_eval.Text = "Eval history: " .. table.concat(lines, " ")
-            end)
-        end
-
-        if ui.sys_perf then
-            pcall(function()
-                ui.sys_perf.Text = string.format("FPS: %d\nScan: %.1fms\nEngine time: %.0fms\nNPS: %d\nPieces: %d\nDepth: %d\nSource: %s",
-                    STATE.fps, STATE.scan_time_ms, STATE.last_engine_time * 1000, STATE.last_nps,
-                    STATE.pieces_found, STATE.last_depth, STATE.last_source)
-                ui.sys_cloud.Text = string.format("Cloud reqs: %d\nHits: %d\nFails: %d\nLast lat: %.0fms",
-                    STATE.cloud_req_count, STATE.cloud_hit_count, STATE.cloud_fail_count, STATE.cloud_last_latency_ms)
-                ui.sys_status.Text = "Status: " .. STATE.status_text
-            end)
-        end
+    match_end_acc = match_end_acc + dt
+    if match_end_acc >= 1 then
+        match_end_acc = 0
+        STATE.last_match_ended = is_match_ended()
     end
 
     if not CONFIG.engine_enabled then return end
-    if is_match_ended() then
+    if STATE.last_match_ended then
         if STATE.status_text ~= "Match over" then set_status("Match over") end
         return
     end
@@ -2131,39 +2469,69 @@ local conn = RunService.Heartbeat:Connect(function(dt)
             task.spawn(function() compute_and_act(true) end)
         end
     elseif CONFIG.show_hint then
-        if my_turn and STATE.hint_sig == "" and not STATE.busy then
+        if my_turn and STATE.hint_sig == 0 and not STATE.busy then
             task.spawn(function() compute_and_act(false) end)
         end
     end
 end)
 
 local function unload()
-    if conn then conn:Disconnect() end
+    if conn then conn:Disconnect(); conn = nil end
     clear_hint()
-    if arrow_overlay then pcall(function() arrow_overlay:Destroy() end) end
-    if STATE.ui.gui then STATE.ui.gui:Destroy() end
+    if STATE.ui.gui then pcall(function() STATE.ui.gui:Destroy() end) end
+    if STATE.arrow_layer then pcall(function() STATE.arrow_layer:Destroy() end) end
+    -- restore namecall if we hooked
+    if STATE.orig_namecall and type(hookmetamethod) == "function" then
+        pcall(function() hookmetamethod(game, "__namecall", STATE.orig_namecall) end)
+    end
     CONFIG.auto_play = false
     save_config()
+    _G.v16_loaded = nil
 end
 
-_G.von_chess_unload = unload
-_G.von_chess_scan = scan_board_pieces
-_G.von_chess_move = do_move
-_G.von_chess_analyze = compute_and_act
-_G.von_chess_fen = function()
-    local st = make_state_from_board()
+_G.v16_unload = unload
+_G.v16_scan = scan_board_pieces
+_G.v16_move = do_move
+_G.v16_analyze = compute_and_act
+_G.v16_fen = function()
+    local st = make_chess_state_from_board()
     local fen = state_to_fen(st)
-    print("[FEN]", fen, "valid:", validate_fen(fen), "kings:", check_kings(st))
+    print("[V16 FEN]", fen)
     return fen
 end
-_G.von_chess_diag = function()
-    print("[DIAG] busy:", STATE.busy, "source:", STATE.last_source, "eval:", STATE.last_eval,
+_G.v16_diag = function()
+    print("[V16 DIAG] busy:", STATE.busy, "source:", STATE.last_source, "eval:", STATE.last_eval,
         "depth:", STATE.last_depth, "best:", STATE.last_best ~= nil,
         "cloud_res:", STATE.cloud_result ~= nil, "reqs:", STATE.cloud_req_count,
         "hits:", STATE.cloud_hit_count, "fails:", STATE.cloud_fail_count)
-    print("[DIAG] castling:", STATE.castling.wk, STATE.castling.wq, STATE.castling.bk, STATE.castling.bq,
-        "ep:", STATE.ep_square and (STATE.ep_square[1] .. "," .. STATE.ep_square[2]) or "nil")
-    print("[DIAG] pieces:", STATE.pieces_found, "board_sig len:", #STATE.board_sig)
+    print("[V16 DIAG] castling:", STATE.castling.wk, STATE.castling.wq, STATE.castling.bk, STATE.castling.bq,
+        "ep:", STATE.ep_square and (STATE.ep_square[1] .. "," .. STATE.ep_square[2]) or "nil",
+        "ply:", tostring(STATE.ply), "next_our_ply:", tostring(STATE.next_our_ply))
+    print("[V16 DIAG] pieces:", STATE.pieces_found, "board_sig:", STATE.board_sig, "arrow_pool:", #STATE.arrow_pool,
+        "arrow_used:", STATE.arrow_pool_used)
+end
+_G.v16_set_ply = function(n)
+    STATE.next_our_ply = n
+    print("[V16] next_our_ply =", n)
+end
+_G.v16_set_side = function(s)
+    if s == "w" or s == "b" then
+        STATE.my_side = s
+        print("[V16] my_side =", s)
+    end
+end
+_G.v16_clear_hint = clear_hint
+_G.v16_help = function()
+    print("[V16 HELP]")
+    print("  _G.v16_unload()")
+    print("  _G.v16_diag()")
+    print("  _G.v16_fen()")
+    print("  _G.v16_scan()")
+    print("  _G.v16_analyze(auto_send)")
+    print("  _G.v16_move(from_sq, to_sq)")
+    print("  _G.v16_set_ply(n)")
+    print("  _G.v16_set_side('w'|'b')")
+    print("  _G.v16_clear_hint()")
 end
 
 return { unload = unload, config = CONFIG, state = STATE }
