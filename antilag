@@ -1,5 +1,4 @@
--- antilag_v1.lua (v1.4 — add render culling + auto-rescan + sound)
--- additive ke v1.3. core logic utuh.
+-- antilag_v1.lua (v1.5.3 — npc_cleanup skip player characters)
 -- unload: _G.al_unload()
 
 if _G.al_unload then pcall(_G.al_unload) end
@@ -39,7 +38,7 @@ local CONFIG = {
     auto_emergency = false,
     emergency_fps_threshold = 20,
     render_enabled = false,
-    render_cull_distance = 250,
+    render_cull_distance = 400,
     render_character_distance = 200,
     render_frustum = true,
     class_toggles = {
@@ -58,7 +57,7 @@ local CLASS_LABEL = {
     light = "Lights",
     highlight = "Highlights / SelectionBox",
     image = "Textures (Decal/SA/Sky/Material)",
-    npc = "NPCs (Humanoid)",
+    npc = "NPCs (Humanoid) — LTM cull",
     mesh = "Mesh 3D",
     postfx = "Post Effects",
     part = "Parts (CastShadow)",
@@ -74,6 +73,7 @@ local STATE = {
     last_scan_ts = 0, scan_time_ms = 0,
     buckets = { fx={}, light={}, highlight={}, image={}, npc={}, mesh={}, postfx={}, part={}, sound={} },
     counts = { fx=0, light=0, highlight=0, image=0, npc=0, mesh=0, postfx=0, part=0, sound=0 },
+    npc_part_set = {},
     snapshot = {}, snapshot_count = 0,
     active_mode = "none",
     potato_applied = false,
@@ -88,12 +88,13 @@ local STATE = {
     _potato_pending = false,
     last_apply_report = nil,
     pre_restore_pos = nil,
-    -- render cull
     render_culled = {},
     render_saved = {},
     render_stats = { parts = 0, chars = 0 },
     render_tick_acc = 0,
-    -- auto-rescan
+    npc_culled_parts = {},
+    npc_orig_ltm = {},
+    npc_tick_acc = 0,
     desc_dirty = false,
     desc_last_event = 0,
     last_auto_scan = 0,
@@ -133,6 +134,9 @@ local function load_config()
     CONFIG.potato_strength = clamp(CONFIG.potato_strength or 50, 0, 100)
     CONFIG.npc_cull_enabled = true
     CONFIG.class_toggles.part = false
+    if CONFIG.render_cull_distance < 300 then
+        CONFIG.render_cull_distance = 400
+    end
 end
 local function save_config()
     if type(writefile) ~= "function" then return end
@@ -236,6 +240,14 @@ local function cleanup_render_culled()
         STATE.render_culled[inst] = nil
         STATE.render_saved[inst] = nil
     end
+    local dead2 = {}
+    for inst in pairs(STATE.npc_culled_parts) do
+        if not inst.Parent then dead2[#dead2 + 1] = inst end
+    end
+    for _, inst in ipairs(dead2) do
+        STATE.npc_culled_parts[inst] = nil
+        STATE.npc_orig_ltm[inst] = nil
+    end
 end
 
 local function scan_workspace()
@@ -247,6 +259,15 @@ local function scan_workspace()
     for _, cls in ipairs(CLASSES) do
         STATE.counts[cls] = #(b[cls] or {})
     end
+    local npc_set = {}
+    for _, m in ipairs(b.npc or {}) do
+        pcall(function()
+            for _, d in ipairs(m:GetDescendants()) do
+                if d:IsA("BasePart") then npc_set[d] = true end
+            end
+        end)
+    end
+    STATE.npc_part_set = npc_set
     STATE.last_scan_ts = now_s()
     STATE.scan_time_ms = (now_s() - t0) * 1000
     pcall(cleanup_render_culled)
@@ -255,7 +276,7 @@ local function scan_workspace()
 end
 
 -- =========================================================
--- 06 SNAPSHOT (per-field src)
+-- 06 SNAPSHOT
 -- =========================================================
 local function record_prop(inst, cls, src, prop, new_val)
     local ok, old = pcall(function() return inst[prop] end)
@@ -369,9 +390,7 @@ local function apply_image_dim(src, strength)
             local cls = im.ClassName
             if cls == "Decal" or cls == "Texture" then
                 record_prop(im, "image", src, "Transparency", t)
-                if clear_at then
-                    record_prop(im, "image", src, "Texture", "")
-                end
+                if clear_at then record_prop(im, "image", src, "Texture", "") end
             elseif cls == "SurfaceAppearance" then
                 record_prop(im, "image", src, "ColorMap", "")
                 record_prop(im, "image", src, "NormalMap", "")
@@ -379,9 +398,7 @@ local function apply_image_dim(src, strength)
                 record_prop(im, "image", src, "MetalnessMap", "")
             elseif cls == "ImageLabel" or cls == "ImageButton" then
                 record_prop(im, "image", src, "ImageTransparency", t)
-                if clear_at then
-                    record_prop(im, "image", src, "Image", "")
-                end
+                if clear_at then record_prop(im, "image", src, "Image", "") end
             elseif cls == "Sky" then
                 record_prop(im, "image", src, "SkyboxBk", "")
                 record_prop(im, "image", src, "SkyboxDn", "")
@@ -393,9 +410,7 @@ local function apply_image_dim(src, strength)
                 record_prop(im, "image", src, "MoonTextureId", "")
                 record_prop(im, "image", src, "StarCount", 0)
             elseif cls == "Atmosphere" then
-                if heavy_at then
-                    record_prop(im, "image", src, "Density", 0)
-                end
+                if heavy_at then record_prop(im, "image", src, "Density", 0) end
             elseif cls == "Clouds" then
                 record_prop(im, "image", src, "Enabled", false)
             elseif cls == "MaterialVariant" then
@@ -428,40 +443,6 @@ local function apply_image_dim(src, strength)
             if k % 200 == 0 then task.wait() end
             if not skip_for_character(fx) then
                 record_prop(fx, "image", src, "Texture", "")
-            end
-        end
-    end
-end
-
-local function apply_npc_cull(src)
-    if not class_allowed("npc") then return end
-    if not CONFIG.npc_cull_enabled then return end
-    local cam = get_camera_pos()
-    local r = CONFIG.npc_cull_radius
-    local i = 0
-    for _, m in ipairs(STATE.buckets.npc or {}) do
-        i = i + 1
-        if i % 30 == 0 then task.wait() end
-        if not skip_for_character(m) then
-            local has_script = false
-            for _, d in ipairs(m:GetDescendants()) do
-                if d:IsA("Script") or d:IsA("LocalScript") then has_script = true; break end
-            end
-            if not has_script then
-                local ok, pos = pcall(function()
-                    local p = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
-                    if p then return p.Position end
-                    return nil
-                end)
-                if ok and pos then
-                    if (pos - cam).Magnitude > r then
-                        for _, d in ipairs(m:GetDescendants()) do
-                            if d:IsA("BasePart") then
-                                record_prop(d, "npc", src, "Transparency", 0.98)
-                            end
-                        end
-                    end
-                end
             end
         end
     end
@@ -511,7 +492,150 @@ local function apply_part_soften(src)
 end
 
 -- =========================================================
--- 08 RENDER CULL (frustum + distance, LTM-based)
+-- 08 NPC DYNAMIC CULL — LTM based (v1.5.3)
+-- =========================================================
+local function npc_cleanup_old_cull()
+    local t_fixed, ltm_fixed = 0, 0
+    local ok, all_desc = pcall(function() return Workspace:GetDescendants() end)
+    if not ok or type(all_desc) ~= "table" then return 0, 0 end
+    local i = 0
+    for _, d in ipairs(all_desc) do
+        i = i + 1
+        if i % 500 == 0 then task.wait() end
+        if d:IsA("BasePart") then
+            -- skip all player characters (Roblox auto-LTM camera occlusion + game visibility)
+            local skip = false
+            local cur = d
+            while cur and cur ~= Workspace do
+                if Players:GetPlayerFromCharacter(cur) then skip = true; break end
+                cur = cur.Parent
+            end
+            if not skip then
+                local t_ok, t = pcall(function() return d.Transparency end)
+                if t_ok and type(t) == "number" and t > 0.9 and t < 1 then
+                    safe_set(d, "Transparency", 0)
+                    t_fixed = t_fixed + 1
+                end
+                local ltm_ok, ltm = pcall(function() return d.LocalTransparencyModifier end)
+                if ltm_ok and type(ltm) == "number" and ltm > 0.9 then
+                    if not STATE.render_culled[d] and not STATE.npc_culled_parts[d] then
+                        safe_set(d, "LocalTransparencyModifier", 0)
+                        ltm_fixed = ltm_fixed + 1
+                    end
+                end
+            end
+        end
+    end
+    return t_fixed, ltm_fixed
+end
+
+local function npc_dynamic_restore()
+    local count = 0
+    for part, orig in pairs(STATE.npc_orig_ltm) do
+        if part.Parent then
+            safe_set(part, "LocalTransparencyModifier", orig or 0)
+            count = count + 1
+        end
+    end
+    table.clear(STATE.npc_culled_parts)
+    table.clear(STATE.npc_orig_ltm)
+    return count
+end
+
+local function npc_force_restore_model(model)
+    local restored = 0
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("BasePart") and STATE.npc_culled_parts[d] then
+            safe_set(d, "LocalTransparencyModifier", STATE.npc_orig_ltm[d] or 0)
+            STATE.npc_culled_parts[d] = nil
+            STATE.npc_orig_ltm[d] = nil
+            restored = restored + 1
+        end
+    end
+    return restored
+end
+
+local function npc_dynamic_tick()
+    local active = (STATE.active_mode == "aggressive") and CONFIG.npc_cull_enabled and class_allowed("npc")
+    if not active then
+        if next(STATE.npc_culled_parts) ~= nil then
+            npc_dynamic_restore()
+        end
+        return
+    end
+
+    local cam = get_camera_pos()
+    local r = CONFIG.npc_cull_radius
+    local near_r = r * 0.85
+    local seen_parts = {}
+
+    for _, m in ipairs(STATE.buckets.npc or {}) do
+        if not skip_for_character(m) then
+            local ok, pos = pcall(function()
+                local p = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
+                if p then return p.Position end
+                return nil
+            end)
+            if ok and pos then
+                local dist = (pos - cam).Magnitude
+                if dist < near_r then
+                    npc_force_restore_model(m)
+                elseif dist > r then
+                    for _, d in ipairs(m:GetDescendants()) do
+                        if d:IsA("BasePart") then
+                            seen_parts[d] = true
+                            local culled = STATE.npc_culled_parts[d]
+                            if not culled then
+                                local ltm_ok, ltm = pcall(function() return d.LocalTransparencyModifier end)
+                                if ltm_ok and type(ltm) == "number" and ltm < 0.9 then
+                                    STATE.npc_orig_ltm[d] = ltm
+                                    STATE.npc_culled_parts[d] = true
+                                    safe_set(d, "LocalTransparencyModifier", 1)
+                                end
+                            end
+                        end
+                    end
+                else
+                    for _, d in ipairs(m:GetDescendants()) do
+                        if d:IsA("BasePart") then seen_parts[d] = true end
+                    end
+                end
+            end
+        end
+    end
+
+    local orphans = {}
+    for part in pairs(STATE.npc_culled_parts) do
+        if part.Parent == nil then
+            orphans[#orphans + 1] = part
+        elseif not seen_parts[part] then
+            local model = part:FindFirstAncestorOfClass("Model")
+            if model then
+                local hrp = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+                if hrp then
+                    local ok, pos = pcall(function() return hrp.Position end)
+                    if ok and pos and (pos - cam).Magnitude < r then
+                        orphans[#orphans + 1] = part
+                    end
+                else
+                    orphans[#orphans + 1] = part
+                end
+            else
+                orphans[#orphans + 1] = part
+            end
+        end
+    end
+    for _, part in ipairs(orphans) do
+        if part.Parent then
+            safe_set(part, "LocalTransparencyModifier", STATE.npc_orig_ltm[part] or 0)
+        end
+        STATE.npc_culled_parts[part] = nil
+        STATE.npc_orig_ltm[part] = nil
+    end
+end
+
+-- =========================================================
+-- 09 RENDER CULL
 -- =========================================================
 local function render_restore()
     for inst in pairs(STATE.render_culled) do
@@ -537,34 +661,54 @@ local function render_tick()
     local cam_look = cf.LookVector
     local dist = CONFIG.render_cull_distance
     local dist2 = dist * dist
+    local near2 = 3600
     local chars_culled = 0
     local parts_culled = 0
+    local npc_set = STATE.npc_part_set or {}
 
-    -- part culling (skip own character parts; other chars handled separately)
-    for _, part in ipairs(STATE.buckets.part or {}) do
-        if not skip_for_character(part) then
-            local ok, pos = pcall(function() return part.Position end)
-            if ok and pos then
+    local buckets_part = STATE.buckets.part or {}
+    for i = 1, #buckets_part do
+        local part = buckets_part[i]
+        if part.Parent ~= nil
+           and not skip_for_character(part)
+           and not npc_set[part] then
+            local was = STATE.render_culled[part]
+            pcall(function()
+                local pos = part.Position
+                local size = part.Size
+                local radius = size.Magnitude * 0.5
                 local rx, ry, rz = pos.X - cam_pos.X, pos.Y - cam_pos.Y, pos.Z - cam_pos.Z
                 local d2 = rx*rx + ry*ry + rz*rz
-                local behind = (rx*cam_look.X + ry*cam_look.Y + rz*cam_look.Z) < -20
-                local should_cull = (d2 > dist2) or (CONFIG.render_frustum and behind)
-                local was = STATE.render_culled[part]
-                if should_cull and not was then
-                    STATE.render_saved[part] = part.LocalTransparencyModifier
-                    part.LocalTransparencyModifier = 1
-                    STATE.render_culled[part] = true
-                elseif not should_cull and was then
-                    part.LocalTransparencyModifier = STATE.render_saved[part] or 0
-                    STATE.render_culled[part] = nil
-                    STATE.render_saved[part] = nil
+                if d2 < near2 then
+                    if was then
+                        part.LocalTransparencyModifier = STATE.render_saved[part] or 0
+                        STATE.render_culled[part] = nil
+                        STATE.render_saved[part] = nil
+                    end
+                else
+                    local behind = (rx*cam_look.X + ry*cam_look.Y + rz*cam_look.Z) < -(radius + 20)
+                    local is_large = (size.X > 50 or size.Y > 50 or size.Z > 50)
+                    local should_cull
+                    if is_large then
+                        should_cull = false
+                    else
+                        should_cull = (d2 > dist2) or (CONFIG.render_frustum and behind)
+                    end
+                    if should_cull and not was then
+                        STATE.render_saved[part] = part.LocalTransparencyModifier
+                        part.LocalTransparencyModifier = 1
+                        STATE.render_culled[part] = true
+                    elseif not should_cull and was then
+                        part.LocalTransparencyModifier = STATE.render_saved[part] or 0
+                        STATE.render_culled[part] = nil
+                        STATE.render_saved[part] = nil
+                    end
                 end
-                if STATE.render_culled[part] then parts_culled = parts_culled + 1 end
-            end
+            end)
+            if STATE.render_culled[part] then parts_culled = parts_culled + 1 end
         end
     end
 
-    -- player character culling (other players only)
     local cdist = CONFIG.render_character_distance
     local cdist2 = cdist * cdist
     for _, plr in ipairs(Players:GetPlayers()) do
@@ -598,6 +742,7 @@ local function render_tick()
                                 end
                             end
                             STATE.render_culled[char] = nil
+                            STATE.render_saved[char] = nil
                         end
                         if STATE.render_culled[char] then chars_culled = chars_culled + 1 end
                     end
@@ -612,7 +757,7 @@ local function render_tick()
 end
 
 -- =========================================================
--- 09 RESTORE
+-- 10 RESTORE
 -- =========================================================
 local function restore_one(inst)
     local s = STATE.snapshot[inst]
@@ -646,6 +791,7 @@ local function restore_all()
     STATE.potato_applied = false
     STATE.emergency_active = false
     render_restore()
+    npc_dynamic_restore()
     if STATE.lighting_orig then
         safe_set(Lighting, "Brightness", STATE.lighting_orig.brightness)
         safe_set(Lighting, "Ambient", STATE.lighting_orig.ambient)
@@ -675,6 +821,13 @@ local function restore_all()
 end
 
 local function restore_class(cls)
+    if cls == "npc" then
+        npc_dynamic_restore()
+        npc_cleanup_old_cull()
+        set_status("restored: npc (LTM + cleanup)")
+        STATE.dirty.stats = true
+        return
+    end
     local list = {}
     for inst, s in pairs(STATE.snapshot) do
         if s.cls == cls then list[#list + 1] = inst end
@@ -691,6 +844,9 @@ local function restore_class(cls)
 end
 
 local function restore_mode(src)
+    if src == "aggressive" then
+        npc_dynamic_restore()
+    end
     local to_remove = {}
     local i = 0
     for inst, s in pairs(STATE.snapshot) do
@@ -718,7 +874,7 @@ local function restore_mode(src)
 end
 
 -- =========================================================
--- 10 BRIGHTNESS
+-- 11 BRIGHTNESS
 -- =========================================================
 local function capture_lighting_orig()
     if STATE.lighting_orig then return end
@@ -750,7 +906,7 @@ local function apply_brightness()
 end
 
 -- =========================================================
--- 11 APPLY MODE / POTATO
+-- 12 APPLY MODE / POTATO
 -- =========================================================
 local function build_report(mode)
     local parts = {}
@@ -782,13 +938,13 @@ local function apply_mode(mode)
             apply_mesh_perf("balanced")
             apply_sound_cull("balanced")
         elseif mode == "aggressive" then
+            npc_cleanup_old_cull()
             apply_shadow_off("aggressive")
             apply_postfx_off("aggressive")
             apply_fx_off("aggressive")
             apply_light_cap("aggressive")
             apply_highlight_off("aggressive")
             apply_mesh_perf("aggressive")
-            apply_npc_cull("aggressive")
             apply_sound_cull("aggressive")
             if class_allowed("part") then apply_part_soften("aggressive") end
         else
@@ -804,6 +960,13 @@ local function apply_mode(mode)
         set_status("mode: " .. mode .. " — 0 changes")
     else
         set_status("mode: " .. mode .. " — " .. rep.total .. " changes [" .. rep.summary .. "]")
+    end
+    if mode == "aggressive" then
+        pcall(npc_dynamic_tick)
+    else
+        if next(STATE.npc_culled_parts) ~= nil then
+            pcall(npc_dynamic_restore)
+        end
     end
     STATE.dirty.stats = true
     STATE.dirty.mode = true
@@ -846,7 +1009,7 @@ local function apply_potato()
 end
 
 -- =========================================================
--- 12 STATS
+-- 13 STATS
 -- =========================================================
 local function refresh_stats()
     local ok, ping = pcall(function()
@@ -864,7 +1027,7 @@ local function refresh_stats()
 end
 
 -- =========================================================
--- 13 EMERGENCY
+-- 14 EMERGENCY
 -- =========================================================
 local emergency_low_ticks, emergency_high_ticks = 0, 0
 
@@ -901,7 +1064,7 @@ local function emergency_tick()
 end
 
 -- =========================================================
--- 14 UI HELPERS
+-- 15 UI HELPERS
 -- =========================================================
 local function bind_tap(btn, cb)
     local last_fire = 0
@@ -1121,7 +1284,7 @@ local function add_toggle(parent, order, label_text, init_val, cb)
 end
 
 -- =========================================================
--- 15 UI BUILD (6 tabs: STATS MODE TUNE CLASS CULL SYS)
+-- 16 UI BUILD
 -- =========================================================
 local build_tab_content
 
@@ -1192,7 +1355,7 @@ local function build_ui()
     title.Size = UDim2.new(1, -60, 1, 0)
     title.Position = UDim2.new(0, 10, 0, 0)
     title.BackgroundTransparency = 1
-    title.Text = "⚡ ANTILAG v1.4"
+    title.Text = "⚡ ANTILAG v1.5.3"
     title.TextColor3 = Color3_fromRGB(240, 245, 250)
     title.TextSize = 12
     title.Font = Enum.Font.GothamBold
@@ -1400,20 +1563,20 @@ local function build_ui()
             end
 
         elseif tab_id == "render" then
-            add_label(sf, 1, "Render Culling (dynamic, LTM)", Color3_fromRGB(180, 210, 255), 20, true)
+            add_label(sf, 1, "Render Culling (sphere frustum)", Color3_fromRGB(180, 210, 255), 20, true)
             add_toggle(sf, 2, "Render Culling ON", CONFIG.render_enabled, function(v)
                 CONFIG.render_enabled = v
                 if not v then render_restore() end
                 save_config()
                 STATE.dirty.render = true
             end)
-            add_slider(sf, 3, "Cull distance (studs)", 100, 500, CONFIG.render_cull_distance, true, function(v)
+            add_slider(sf, 3, "Cull distance (studs)", 100, 800, CONFIG.render_cull_distance, true, function(v)
                 CONFIG.render_cull_distance = v
             end)
             add_slider(sf, 4, "Player distance (studs)", 50, 500, CONFIG.render_character_distance, true, function(v)
                 CONFIG.render_character_distance = v
             end)
-            add_toggle(sf, 5, "Frustum culling (behind cam)", CONFIG.render_frustum, function(v)
+            add_toggle(sf, 5, "Frustum culling (sphere)", CONFIG.render_frustum, function(v)
                 CONFIG.render_frustum = v; save_config()
             end)
             STATE.ui.render_stats_label = add_label(sf, 6, "culled: — parts, — chars", Color3_fromRGB(140, 220, 140), 22, true)
@@ -1461,7 +1624,7 @@ local function build_ui()
 end
 
 -- =========================================================
--- 16 UI UPDATE
+-- 17 UI UPDATE
 -- =========================================================
 local function update_ui_stats()
     if not STATE.ui.stats_label then return end
@@ -1508,12 +1671,15 @@ end
 
 local function update_ui_sys()
     if STATE.ui.sys_label then
+        local npc_c = 0
+        for _ in pairs(STATE.npc_culled_parts) do npc_c = npc_c + 1 end
         STATE.ui.sys_label.Text = table.concat({
             "scan time: " .. string.format("%.1fms", STATE.scan_time_ms),
             "snapshot entries: " .. STATE.snapshot_count,
             "active mode: " .. tostring(STATE.active_mode),
             "potato: " .. tostring(CONFIG.potato_enabled),
             "render: " .. tostring(CONFIG.render_enabled),
+            "npc culled (LTM): " .. npc_c,
             "emergency: " .. tostring(STATE.emergency_active),
             "status: " .. STATE.status_text,
         }, "\n")
@@ -1537,7 +1703,7 @@ local function flush_ui()
 end
 
 -- =========================================================
--- 17 MAIN LOOP + AUTO-RESCAN HOOK
+-- 18 MAIN LOOP + AUTO-RESCAN HOOK
 -- =========================================================
 task.spawn(function()
     local ok, err = pcall(build_ui)
@@ -1548,9 +1714,9 @@ pcall(function()
     capture_lighting_orig()
     scan_workspace()
     refresh_stats()
+    npc_cleanup_old_cull()
 end)
 
--- auto-rescan via DescendantAdded/Removing (debounced di heartbeat)
 STATE.desc_conn = Workspace.DescendantAdded:Connect(function(inst)
     STATE.desc_dirty = true
     STATE.desc_last_event = os.clock()
@@ -1570,7 +1736,6 @@ STATE.pixel_conn = RunService.RenderStepped:Connect(function(dt)
 end)
 
 STATE.heartbeat_conn = RunService.Heartbeat:Connect(function(dt)
-    -- auto-rescan (DescendantAdded debounce 0.5s + min 1s between scans)
     if STATE.desc_dirty and (os.clock() - STATE.desc_last_event) > 0.5 then
         if (os.clock() - STATE.last_auto_scan) > 1 and not STATE.busy then
             STATE.desc_dirty = false
@@ -1579,18 +1744,22 @@ STATE.heartbeat_conn = RunService.Heartbeat:Connect(function(dt)
         end
     end
 
-    -- periodic full scan fallback (60s)
     scan_acc = scan_acc + dt
     if scan_acc >= 60 then
         scan_acc = 0
         if not STATE.busy then pcall(scan_workspace) end
     end
 
-    -- render cull tick (1s)
     STATE.render_tick_acc = STATE.render_tick_acc + dt
-    if STATE.render_tick_acc >= 1 then
+    if STATE.render_tick_acc >= 0.3 then
         STATE.render_tick_acc = 0
         if CONFIG.render_enabled then pcall(render_tick) end
+    end
+
+    STATE.npc_tick_acc = STATE.npc_tick_acc + dt
+    if STATE.npc_tick_acc >= 0.3 then
+        STATE.npc_tick_acc = 0
+        pcall(npc_dynamic_tick)
     end
 
     stats_acc = stats_acc + dt
@@ -1615,13 +1784,15 @@ STATE.heartbeat_conn = RunService.Heartbeat:Connect(function(dt)
 end)
 
 -- =========================================================
--- 18 API + UNLOAD
+-- 19 API + UNLOAD
 -- =========================================================
 local function unload()
     if STATE.pixel_conn then STATE.pixel_conn:Disconnect(); STATE.pixel_conn = nil end
     if STATE.heartbeat_conn then STATE.heartbeat_conn:Disconnect(); STATE.heartbeat_conn = nil end
     if STATE.desc_conn then STATE.desc_conn:Disconnect(); STATE.desc_conn = nil end
     render_restore()
+    npc_dynamic_restore()
+    npc_cleanup_old_cull()
     if STATE.lighting_orig then
         safe_set(Lighting, "Brightness", STATE.lighting_orig.brightness)
         safe_set(Lighting, "Ambient", STATE.lighting_orig.ambient)
@@ -1661,6 +1832,46 @@ end
 _G.al_render_stats = function()
     print("[AL RENDER] parts culled:", STATE.render_stats.parts or 0, "chars culled:", STATE.render_stats.chars or 0)
 end
+_G.al_npc_stats = function()
+    local c = 0
+    for _ in pairs(STATE.npc_culled_parts) do c = c + 1 end
+    print("[AL NPC] culled parts (LTM):", c, "npc_cull_enabled:", CONFIG.npc_cull_enabled, "radius:", CONFIG.npc_cull_radius)
+end
+_G.al_npc_restore = function()
+    local n = npc_dynamic_restore()
+    local t, l = npc_cleanup_old_cull()
+    print("[AL NPC] LTM restored:", n, "| Transparency fixed:", t, "| LTM fixed:", l)
+end
+_G.al_npc_diag = function()
+    print("[AL NPC DIAG]")
+    local cam = get_camera_pos()
+    local culled = 0
+    for _ in pairs(STATE.npc_culled_parts) do culled = culled + 1 end
+    print("  culled parts (LTM):", culled)
+    print("  npc bucket count:", #(STATE.buckets.npc or {}))
+    for i, m in ipairs(STATE.buckets.npc or {}) do
+        if i > 15 then print("  ... (" .. (#STATE.buckets.npc - 15) .. " more)"); break end
+        local hrp = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
+        local pos_str = "?"
+        if hrp then
+            local ok, p = pcall(function() return hrp.Position end)
+            if ok and p then
+                pos_str = string.format("dist=%.0f", (p - cam).Magnitude)
+            end
+        end
+        local vis, inv, ltm_c = 0, 0, 0
+        for _, d in ipairs(m:GetDescendants()) do
+            if d:IsA("BasePart") then
+                local t = safe_get(d, "Transparency", 0)
+                local ltm = safe_get(d, "LocalTransparencyModifier", 0)
+                if t < 0.5 and ltm < 0.5 then vis = vis + 1
+                else inv = inv + 1 end
+                if ltm >= 0.9 then ltm_c = ltm_c + 1 end
+            end
+        end
+        print(string.format("  [%d] %s %s  vis=%d inv=%d ltm_cull=%d", i, m.Name, pos_str, vis, inv, ltm_c))
+    end
+end
 _G.al_report = function()
     local r = STATE.last_apply_report
     if not r then print("[AL] no apply yet"); return end
@@ -1684,6 +1895,9 @@ _G.al_stats = function()
 end
 _G.al_diag = function()
     _G.al_stats()
+    local nc = 0
+    for _ in pairs(STATE.npc_culled_parts) do nc = nc + 1 end
+    print("  npc culled (LTM):", nc)
     print("  status:", STATE.status_text)
 end
 _G.al_reset_config = function()
@@ -1703,6 +1917,7 @@ _G.al_help = function()
     print("  _G.al_brightness(-100..+100)")
     print("  _G.al_render(enabled, cull_dist, char_dist)")
     print("  _G.al_render_stats()")
+    print("  _G.al_npc_stats() _G.al_npc_restore() _G.al_npc_diag()")
     print("  _G.al_report() _G.al_stats() _G.al_diag()")
     print("  _G.al_reset_config()")
     print("  _G.al_unload()")
