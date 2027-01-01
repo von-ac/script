@@ -1,4 +1,4 @@
--- antilag_v1.lua (v1.6 — audit fixes A-J)
+-- antilag_v1.lua (v1.6.1 — player char cache + fast skip + async cleanup)
 -- unload: _G.al_unload()
 
 if _G.al_unload then pcall(_G.al_unload) end
@@ -74,6 +74,7 @@ local STATE = {
     buckets = { fx={}, light={}, highlight={}, image={}, npc={}, mesh={}, postfx={}, part={}, sound={} },
     counts = { fx=0, light=0, highlight=0, image=0, npc=0, mesh=0, postfx=0, part=0, sound=0 },
     npc_part_set = {},
+    player_char_parts = {},
     snapshot = {}, snapshot_count = 0,
     active_mode = "none",
     potato_applied = false,
@@ -130,14 +131,12 @@ local function load_config()
             CONFIG[k] = v
         end
     end
-    -- v1.6: mode is session-only. reset ke passive.
     CONFIG.mode = "passive"
     CONFIG.brightness = clamp(CONFIG.brightness or 0, -100, 100)
     CONFIG.potato_strength = clamp(CONFIG.potato_strength or 50, 0, 100)
     if CONFIG.render_cull_distance < 300 then
         CONFIG.render_cull_distance = 400
     end
-    -- clamp panel pos to viewport
     local cam = Workspace.CurrentCamera
     if cam then
         local vp = cam.ViewportSize
@@ -175,7 +174,7 @@ local function safe_set(obj, prop, val)
 end
 
 -- =========================================================
--- 05 SCAN
+-- 05 SCAN + PLAYER CHAR CACHE
 -- =========================================================
 local function get_camera_pos()
     local cam = Workspace.CurrentCamera
@@ -186,16 +185,36 @@ local function get_camera_pos()
     return Vector3.new(0, 0, 0)
 end
 
--- v1.6: skip ALL player characters (not only local)
+-- v1.6.1: cache-based fast check (hash lookup, not ancestor walk)
+local function rebuild_player_char_parts()
+    local set = {}
+    local ok = pcall(function()
+        for _, plr in ipairs(Players:GetPlayers()) do
+            local char = plr.Character
+            if char and char.Parent then
+                set[char] = true
+                for _, d in ipairs(char:GetDescendants()) do
+                    set[d] = true
+                end
+            end
+        end
+    end)
+    if ok then
+        STATE.player_char_parts = set
+    end
+end
+
 local function skip_for_any_character(inst)
     if not inst then return false end
-    local cur = inst
-    while cur and cur ~= Workspace do
-        local ok, plr = pcall(function() return Players:GetPlayerFromCharacter(cur) end)
-        if ok and plr then return true end
-        cur = cur.Parent
+    local set = STATE.player_char_parts
+    if set and set[inst] then return true end
+    -- fallback for stale cache (newly spawned char parts)
+    if inst:IsA("Model") then
+        return Players:GetPlayerFromCharacter(inst) ~= nil
     end
-    return false
+    local model = inst:FindFirstAncestorOfClass("Model")
+    if not model then return false end
+    return Players:GetPlayerFromCharacter(model) ~= nil
 end
 
 local function classify_workspace()
@@ -220,7 +239,6 @@ local function classify_workspace()
             end
         elseif cls == "MeshPart" or cls == "SpecialMesh" then
             buckets.mesh[#buckets.mesh + 1] = inst
-            -- v1.6: MeshPart is also BasePart → include in part bucket for render cull
             if inst:IsA("BasePart") then
                 parts = parts + 1
                 buckets.part[#buckets.part + 1] = inst
@@ -281,6 +299,7 @@ end
 
 local function scan_workspace()
     local t0 = now_s()
+    rebuild_player_char_parts()
     local ok, b, p = pcall(classify_workspace)
     if not ok then set_status("scan err"); return end
     STATE.buckets = b
@@ -495,36 +514,27 @@ local function apply_part_soften(src)
 end
 
 -- =========================================================
--- 08 NPC DYNAMIC CULL — LTM based (v1.6)
+-- 08 NPC DYNAMIC CULL (LTM) + FAST CLEANUP
 -- =========================================================
 local function npc_cleanup_old_cull()
-    -- v1.6: only touch Transparency == 0.98 (our old v1.5.x cull value)
-    -- + only inside a Humanoid Model (NPC context)
-    -- + skip all player characters
-    -- LTM cleanup removed (too risky — could hide game-design invisibility)
     local t_fixed = 0
     local ok, all_desc = pcall(function() return Workspace:GetDescendants() end)
     if not ok or type(all_desc) ~= "table" then return 0 end
-    local i = 0
-    for _, d in ipairs(all_desc) do
-        i = i + 1
-        if i % 500 == 0 then task.wait() end
-        if d:IsA("BasePart") then
+    local t0 = now_s()
+    for i = 1, #all_desc do
+        local d = all_desc[i]
+        if d:IsA("BasePart") and d.Parent ~= nil and d.Transparency == 0.98 then
             if not skip_for_any_character(d) then
-                local t_ok, t = pcall(function() return d.Transparency end)
-                if t_ok and type(t) == "number" and abs(t - 0.98) < 0.01 then
-                    local model = d:FindFirstAncestorOfClass("Model")
-                    local is_npc = false
-                    if model then
-                        local h_ok, h = pcall(function() return model:FindFirstChildOfClass("Humanoid") end)
-                        is_npc = h_ok and h ~= nil
-                    end
-                    if is_npc then
-                        safe_set(d, "Transparency", 0)
-                        t_fixed = t_fixed + 1
-                    end
+                local model = d:FindFirstAncestorOfClass("Model")
+                if model and model:FindFirstChildOfClass("Humanoid") then
+                    safe_set(d, "Transparency", 0)
+                    t_fixed = t_fixed + 1
                 end
             end
+        end
+        if (i % 200 == 0) and ((now_s() - t0) > 0.008) then
+            task.wait()
+            t0 = now_s()
         end
     end
     return t_fixed
@@ -636,7 +646,7 @@ local function npc_dynamic_tick()
 end
 
 -- =========================================================
--- 08b SOUND DYNAMIC CULL (v1.6)
+-- 08b SOUND DYNAMIC CULL
 -- =========================================================
 local function sound_dynamic_restore()
     local count = 0
@@ -720,12 +730,13 @@ local function render_tick()
     local chars_culled = 0
     local parts_culled = 0
     local npc_set = STATE.npc_part_set or {}
+    local player_set = STATE.player_char_parts or {}
 
     local buckets_part = STATE.buckets.part or {}
     for i = 1, #buckets_part do
         local part = buckets_part[i]
         if part.Parent ~= nil
-           and not skip_for_any_character(part)
+           and not player_set[part]
            and not npc_set[part] then
             local was = STATE.render_culled[part]
             pcall(function()
@@ -847,7 +858,6 @@ local function restore_all()
     STATE.emergency_active = false
     STATE._potato_pending = false
     STATE._brightness_pending = false
-    -- v1.6: Restore All also disables potato/render/feature toggles
     CONFIG.potato_enabled = false
     CONFIG.render_enabled = false
     render_restore()
@@ -989,7 +999,6 @@ local function apply_mode(mode)
     if STATE.busy then return end
     STATE.busy = true
     STATE._apply_counts = {}
-    -- v1.6: restore previous mode first → clean slate
     if STATE.active_mode ~= "none" and STATE.active_mode ~= mode then
         pcall(restore_mode, STATE.active_mode)
     end
@@ -1008,7 +1017,6 @@ local function apply_mode(mode)
             apply_highlight_off("balanced")
             apply_mesh_perf("balanced")
         elseif mode == "aggressive" then
-            npc_cleanup_old_cull()
             apply_shadow_off("aggressive")
             apply_postfx_off("aggressive")
             apply_fx_off("aggressive")
@@ -1054,7 +1062,6 @@ local function apply_potato()
             return
         end
         scan_workspace()
-        -- v1.6: potato does NOT touch GlobalShadows (owned by modes)
         apply_image_dim("potato", CONFIG.potato_strength)
         apply_mesh_perf("potato")
         STATE.potato_applied = true
@@ -1133,7 +1140,7 @@ local function emergency_tick()
 end
 
 -- =========================================================
--- 15 UI HELPERS (v1.6: connections tracked, auto-disconnect on Destroy)
+-- 15 UI HELPERS
 -- =========================================================
 local function bind_tap(btn, cb)
     local last_fire = 0
@@ -1309,7 +1316,6 @@ local function add_slider(parent, order, label_text, min_v, max_v, init_v, is_in
     end))
     table.insert(conns, UIS.InputEnded:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-            -- v1.6: only save when this slider was actually being dragged
             if dragging then
                 dragging = false
                 save_config()
@@ -1440,7 +1446,7 @@ local function build_ui()
     title.Size = UDim2.new(1, -60, 1, 0)
     title.Position = UDim2.new(0, 10, 0, 0)
     title.BackgroundTransparency = 1
-    title.Text = "⚡ ANTILAG v1.6"
+    title.Text = "⚡ ANTILAG v1.6.1"
     title.TextColor3 = Color3_fromRGB(240, 245, 250)
     title.TextSize = 12
     title.Font = Enum.Font.GothamBold
@@ -1794,18 +1800,55 @@ local function flush_ui()
 end
 
 -- =========================================================
--- 18 MAIN LOOP + AUTO-RESCAN HOOK
+-- 18 MAIN LOOP + PLAYER HOOKS + ASYNC CLEANUP
 -- =========================================================
 task.spawn(function()
     local ok, err = pcall(build_ui)
     if not ok then print("[AL] UI err:", err) end
 end)
 
+local player_char_conns = {}
+local player_added_conn = nil
+local player_removing_conn = nil
+
+local function hook_player(plr)
+    if player_char_conns[plr] then return end
+    player_char_conns[plr] = plr.CharacterAdded:Connect(function()
+        task.wait(0.1)
+        rebuild_player_char_parts()
+    end)
+end
+
+local function setup_player_hooks()
+    for _, plr in ipairs(Players:GetPlayers()) do hook_player(plr) end
+    if not player_added_conn then
+        player_added_conn = Players.PlayerAdded:Connect(function(plr)
+            hook_player(plr)
+            task.wait(0.1)
+            rebuild_player_char_parts()
+        end)
+    end
+    if not player_removing_conn then
+        player_removing_conn = Players.PlayerRemoving:Connect(function(plr)
+            local c = player_char_conns[plr]
+            if c then c:Disconnect(); player_char_conns[plr] = nil end
+            rebuild_player_char_parts()
+        end)
+    end
+end
+
 pcall(function()
     capture_lighting_orig()
+    rebuild_player_char_parts()
     scan_workspace()
     refresh_stats()
-    npc_cleanup_old_cull()
+end)
+setup_player_hooks()
+
+-- async cleanup: tidak blocking saat init
+task.spawn(function()
+    task.wait(1)
+    pcall(npc_cleanup_old_cull)
 end)
 
 STATE.desc_conn = Workspace.DescendantAdded:Connect(function(inst)
@@ -1827,7 +1870,6 @@ STATE.pixel_conn = RunService.RenderStepped:Connect(function(dt)
 end)
 
 STATE.heartbeat_conn = RunService.Heartbeat:Connect(function(dt)
-    -- v1.6: debounce 2s + min 5s between auto scans
     if STATE.desc_dirty and (os.clock() - STATE.desc_last_event) > 2 then
         if (os.clock() - STATE.last_auto_scan) > 5 and not STATE.busy then
             STATE.desc_dirty = false
@@ -1890,10 +1932,14 @@ local function unload()
     if STATE.pixel_conn then STATE.pixel_conn:Disconnect(); STATE.pixel_conn = nil end
     if STATE.heartbeat_conn then STATE.heartbeat_conn:Disconnect(); STATE.heartbeat_conn = nil end
     if STATE.desc_conn then STATE.desc_conn:Disconnect(); STATE.desc_conn = nil end
+    if player_added_conn then player_added_conn:Disconnect(); player_added_conn = nil end
+    if player_removing_conn then player_removing_conn:Disconnect(); player_removing_conn = nil end
+    for _, c in pairs(player_char_conns) do c:Disconnect() end
+    table.clear(player_char_conns)
     render_restore()
     npc_dynamic_restore()
     sound_dynamic_restore()
-    npc_cleanup_old_cull()
+    task.spawn(function() pcall(npc_cleanup_old_cull) end)
     if STATE.lighting_orig then
         safe_set(Lighting, "Brightness", STATE.lighting_orig.brightness)
         safe_set(Lighting, "Ambient", STATE.lighting_orig.ambient)
@@ -1950,6 +1996,7 @@ _G.al_npc_diag = function()
     for _ in pairs(STATE.npc_culled_parts) do culled = culled + 1 end
     print("  culled parts (LTM):", culled)
     print("  npc bucket count:", #(STATE.buckets.npc or {}))
+    print("  player char cache size:", (function() local n=0 for _ in pairs(STATE.player_char_parts) do n=n+1 end return n end)())
     for i, m in ipairs(STATE.buckets.npc or {}) do
         if i > 15 then print("  ... (" .. (#STATE.buckets.npc - 15) .. " more)"); break end
         local hrp = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
@@ -1982,6 +2029,12 @@ _G.al_sound_restore = function()
     local n = sound_dynamic_restore()
     print("[AL SOUND] restored:", n)
 end
+_G.al_char_cache_rebuild = function()
+    rebuild_player_char_parts()
+    local n = 0
+    for _ in pairs(STATE.player_char_parts) do n = n + 1 end
+    print("[AL CHAR CACHE] rebuilt, size:", n)
+end
 _G.al_report = function()
     local r = STATE.last_apply_report
     if not r then print("[AL] no apply yet"); return end
@@ -2009,7 +2062,9 @@ _G.al_diag = function()
     for _ in pairs(STATE.npc_culled_parts) do nc = nc + 1 end
     local sc = 0
     for _ in pairs(STATE.sound_orig_vol) do sc = sc + 1 end
-    print("  npc culled (LTM):", nc, "sound culled:", sc)
+    local pc = 0
+    for _ in pairs(STATE.player_char_parts) do pc = pc + 1 end
+    print("  npc culled (LTM):", nc, "sound culled:", sc, "player char cache:", pc)
     print("  status:", STATE.status_text)
 end
 _G.al_reset_config = function()
@@ -2031,6 +2086,7 @@ _G.al_help = function()
     print("  _G.al_render_stats()")
     print("  _G.al_npc_stats() _G.al_npc_restore() _G.al_npc_diag()")
     print("  _G.al_sound_stats() _G.al_sound_restore()")
+    print("  _G.al_char_cache_rebuild()")
     print("  _G.al_report() _G.al_stats() _G.al_diag()")
     print("  _G.al_reset_config()")
     print("  _G.al_unload()")
