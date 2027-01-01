@@ -1,4 +1,4 @@
--- von_chess_v16.lua (v16.2 arrow fix — own ScreenGui, absolute screen coords)
+-- von_chess_v16.lua (v16.3 merged — fixed scan rect cache + arrow screen)
 -- auto-unloads prior v16 if loaded. v15 untouched.
 
 if _G.v16_unload then pcall(_G.v16_unload) end
@@ -1067,8 +1067,10 @@ local function request_cloud_eval(fen, multipv)
 end
 
 -- =========================================================
--- 12 SCAN
+-- 12 SCAN (rect cache invalidates on board move too)
 -- =========================================================
+local rect_cache_bx, rect_cache_by = nil, nil
+
 local function get_board()
     local pg = lp:FindFirstChild("PlayerGui")
     local fs = pg and pg:FindFirstChild("ForkStudy")
@@ -1112,6 +1114,9 @@ local function refresh_rect_cache(board)
     STATE.rect_cache_ts = now_s()
     local sz = safe_get(board, "AbsoluteSize", Vector2.new(0, 0))
     STATE.rect_cache_size = sz.X * 1000 + sz.Y
+    local bp = safe_get(board, "AbsolutePosition", Vector2.new(0, 0))
+    rect_cache_bx = bp.X
+    rect_cache_by = bp.Y
 end
 
 local function scan_board_pieces()
@@ -1124,9 +1129,15 @@ local function scan_board_pieces()
         STATE.board_sig = 0
         return false
     end
+
     local bsize = safe_get(board, "AbsoluteSize", Vector2.new(0, 0))
     local bsize_sig = bsize.X * 1000 + bsize.Y
-    if not STATE.rect_cache or (now_s() - STATE.rect_cache_ts) > 2 or STATE.rect_cache_size ~= bsize_sig then
+    local bpos = safe_get(board, "AbsolutePosition", Vector2.new(0, 0))
+    local moved = (rect_cache_bx == nil) or (abs(bpos.X - rect_cache_bx) > 1) or (abs(bpos.Y - rect_cache_by) > 1)
+    local timed_out = (now_s() - STATE.rect_cache_ts) > 2
+    local size_changed = STATE.rect_cache_size ~= bsize_sig
+
+    if (not STATE.rect_cache) or moved or timed_out or size_changed then
         refresh_rect_cache(board)
     end
     local rect_cache = STATE.rect_cache
