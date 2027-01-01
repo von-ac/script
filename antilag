@@ -1,0 +1,1711 @@
+-- antilag_v1.lua (v1.4 — add render culling + auto-rescan + sound)
+-- additive ke v1.3. core logic utuh.
+-- unload: _G.al_unload()
+
+if _G.al_unload then pcall(_G.al_unload) end
+_G.al_loaded = true
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Lighting = game:GetService("Lighting")
+local MaterialService = game:GetService("MaterialService")
+local HttpService = game:GetService("HttpService")
+local UIS = game:GetService("UserInputService")
+local Stats = game:GetService("Stats")
+local Workspace = game:GetService("Workspace")
+local lp = Players.LocalPlayer
+
+local floor, abs, sqrt, min, max, clamp = math.floor, math.abs, math.sqrt, math.min, math.max, math.clamp
+local Color3_new = Color3.new
+local Color3_fromRGB = Color3.fromRGB
+
+local function now_s() return os.clock() end
+
+-- =========================================================
+-- 02 CONST + CLASSES
+-- =========================================================
+local SAVE_FILE = "antilag_v1.json"
+
+local CONFIG = {
+    mode = "passive",
+    potato_enabled = false,
+    potato_strength = 50,
+    brightness = 0,
+    npc_cull_radius = 100,
+    npc_cull_enabled = true,
+    light_cap = 6,
+    fx_rate_threshold = 15,
+    sound_cull_radius = 100,
+    auto_emergency = false,
+    emergency_fps_threshold = 20,
+    render_enabled = false,
+    render_cull_distance = 250,
+    render_character_distance = 200,
+    render_frustum = true,
+    class_toggles = {
+        fx = true, light = true, highlight = true, image = true,
+        npc = true, mesh = true, postfx = true, part = false,
+        sound = true,
+    },
+    panel_pos = { x = 100, y = 80 },
+    panel_visible = true,
+}
+
+local CLASSES = { "fx", "light", "highlight", "image", "npc", "mesh", "postfx", "part", "sound" }
+
+local CLASS_LABEL = {
+    fx = "Effects (Particle/Beam/Trail)",
+    light = "Lights",
+    highlight = "Highlights / SelectionBox",
+    image = "Textures (Decal/SA/Sky/Material)",
+    npc = "NPCs (Humanoid)",
+    mesh = "Mesh 3D",
+    postfx = "Post Effects",
+    part = "Parts (CastShadow)",
+    sound = "Sounds (far)",
+}
+
+-- =========================================================
+-- 03 STATE
+-- =========================================================
+local STATE = {
+    busy = false,
+    status_text = "idle",
+    last_scan_ts = 0, scan_time_ms = 0,
+    buckets = { fx={}, light={}, highlight={}, image={}, npc={}, mesh={}, postfx={}, part={}, sound={} },
+    counts = { fx=0, light=0, highlight=0, image=0, npc=0, mesh=0, postfx=0, part=0, sound=0 },
+    snapshot = {}, snapshot_count = 0,
+    active_mode = "none",
+    potato_applied = false,
+    emergency_active = false,
+    fps = 0, ping_ms = 0, mem_mb = 0, parts_count = 0,
+    lighting_orig = nil,
+    ui = {},
+    dirty = { stats=true, mode=true, tune=true, class=true, sys=true, render=true },
+    pixel_conn = nil, heartbeat_conn = nil, desc_conn = nil,
+    _apply_counts = {},
+    _brightness_pending = false,
+    _potato_pending = false,
+    last_apply_report = nil,
+    pre_restore_pos = nil,
+    -- render cull
+    render_culled = {},
+    render_saved = {},
+    render_stats = { parts = 0, chars = 0 },
+    render_tick_acc = 0,
+    -- auto-rescan
+    desc_dirty = false,
+    desc_last_event = 0,
+    last_auto_scan = 0,
+}
+
+_G.al_state = STATE
+_G.al_config = CONFIG
+
+-- =========================================================
+-- 04 IO
+-- =========================================================
+local function load_config()
+    if type(readfile) ~= "function" or type(isfile) ~= "function" then return end
+    local ok, exists = pcall(isfile, SAVE_FILE)
+    if not ok or not exists then return end
+    local ok2, data = pcall(readfile, SAVE_FILE)
+    if not ok2 or type(data) ~= "string" or data == "" then return end
+    local ok3, decoded = pcall(function() return HttpService:JSONDecode(data) end)
+    if not ok3 or type(decoded) ~= "table" then return end
+    for k, v in pairs(decoded) do
+        if k == "class_toggles" and type(v) == "table" then
+            for ck, cv in pairs(v) do
+                if CONFIG.class_toggles[ck] ~= nil and type(cv) == "boolean" then
+                    CONFIG.class_toggles[ck] = cv
+                end
+            end
+        elseif k == "panel_pos" and type(v) == "table" and type(v.x)=="number" and type(v.y)=="number" then
+            CONFIG.panel_pos = { x = v.x, y = v.y }
+        elseif CONFIG[k] ~= nil and type(v) == type(CONFIG[k]) then
+            CONFIG[k] = v
+        end
+    end
+    if CONFIG.mode ~= "passive" and CONFIG.mode ~= "balanced" and CONFIG.mode ~= "aggressive" then
+        CONFIG.mode = "passive"
+    end
+    CONFIG.brightness = clamp(CONFIG.brightness or 0, -100, 100)
+    CONFIG.potato_strength = clamp(CONFIG.potato_strength or 50, 0, 100)
+    CONFIG.npc_cull_enabled = true
+    CONFIG.class_toggles.part = false
+end
+local function save_config()
+    if type(writefile) ~= "function" then return end
+    local ok, encoded = pcall(function() return HttpService:JSONEncode(CONFIG) end)
+    if ok then pcall(writefile, SAVE_FILE, encoded) end
+end
+pcall(load_config)
+
+local function set_status(txt)
+    if STATE.status_text ~= txt then
+        STATE.status_text = txt
+        STATE.dirty.sys = true
+        STATE.dirty.mode = true
+    end
+end
+
+local function safe_get(obj, prop, default)
+    local ok, val = pcall(function() return obj[prop] end)
+    if ok and val ~= nil then return val end
+    return default
+end
+local function safe_set(obj, prop, val)
+    local ok = pcall(function() obj[prop] = val end)
+    return ok
+end
+
+-- =========================================================
+-- 05 SCAN
+-- =========================================================
+local function get_camera_pos()
+    local cam = Workspace.CurrentCamera
+    if cam then
+        local ok, cf = pcall(function() return cam.CFrame end)
+        if ok and cf then return cf.Position end
+    end
+    return Vector3.new(0, 0, 0)
+end
+
+local function skip_for_character(inst)
+    local ch = lp and lp.Character
+    if ch and (inst == ch or inst:IsDescendantOf(ch)) then return true end
+    return false
+end
+
+local function classify_workspace()
+    local buckets = { fx={}, light={}, highlight={}, image={}, npc={}, mesh={}, postfx={}, part={}, sound={} }
+    local parts = 0
+    local ok, desc = pcall(function() return Workspace:GetDescendants() end)
+    if not ok or type(desc) ~= "table" then desc = {} end
+    for _, inst in ipairs(desc) do
+        local cls = inst.ClassName
+        if cls == "ParticleEmitter" or cls == "Beam" or cls == "Trail" or cls == "Smoke" or cls == "Fire" or cls == "Sparkles" then
+            buckets.fx[#buckets.fx + 1] = inst
+        elseif cls == "PointLight" or cls == "SpotLight" or cls == "SurfaceLight" then
+            buckets.light[#buckets.light + 1] = inst
+        elseif cls == "Highlight" or cls == "SelectionBox" or cls == "BoxHandleAdornment" then
+            buckets.highlight[#buckets.highlight + 1] = inst
+        elseif cls == "Decal" or cls == "Texture" or cls == "SurfaceAppearance" or cls == "ImageLabel" or cls == "ImageButton" then
+            buckets.image[#buckets.image + 1] = inst
+        elseif cls == "Model" then
+            local ok2, h = pcall(function() return inst:FindFirstChildOfClass("Humanoid") end)
+            if ok2 and h and not skip_for_character(inst) then
+                buckets.npc[#buckets.npc + 1] = inst
+            end
+        elseif cls == "MeshPart" or cls == "SpecialMesh" then
+            buckets.mesh[#buckets.mesh + 1] = inst
+        elseif cls == "Sound" then
+            buckets.sound[#buckets.sound + 1] = inst
+        elseif inst:IsA("BasePart") then
+            parts = parts + 1
+            buckets.part[#buckets.part + 1] = inst
+        end
+    end
+    local ok3, lch = pcall(function() return Lighting:GetChildren() end)
+    if ok3 and type(lch) == "table" then
+        for _, ch in ipairs(lch) do
+            if ch:IsA("PostEffect") then
+                buckets.postfx[#buckets.postfx + 1] = ch
+            elseif ch.ClassName == "Sky" or ch.ClassName == "Atmosphere" or ch.ClassName == "Clouds" then
+                buckets.image[#buckets.image + 1] = ch
+            end
+        end
+    end
+    local ok4, mats = pcall(function() return MaterialService:GetChildren() end)
+    if ok4 and type(mats) == "table" then
+        for _, mv in ipairs(mats) do
+            if mv:IsA("MaterialVariant") then
+                buckets.image[#buckets.image + 1] = mv
+            end
+        end
+    end
+    return buckets, parts
+end
+
+local function cleanup_render_culled()
+    local dead = {}
+    for inst in pairs(STATE.render_culled) do
+        if not inst.Parent then dead[#dead + 1] = inst end
+    end
+    for _, inst in ipairs(dead) do
+        STATE.render_culled[inst] = nil
+        STATE.render_saved[inst] = nil
+    end
+end
+
+local function scan_workspace()
+    local t0 = now_s()
+    local ok, b, p = pcall(classify_workspace)
+    if not ok then set_status("scan err"); return end
+    STATE.buckets = b
+    STATE.parts_count = p or 0
+    for _, cls in ipairs(CLASSES) do
+        STATE.counts[cls] = #(b[cls] or {})
+    end
+    STATE.last_scan_ts = now_s()
+    STATE.scan_time_ms = (now_s() - t0) * 1000
+    pcall(cleanup_render_culled)
+    STATE.dirty.stats = true
+    STATE.dirty.class = true
+end
+
+-- =========================================================
+-- 06 SNAPSHOT (per-field src)
+-- =========================================================
+local function record_prop(inst, cls, src, prop, new_val)
+    local ok, old = pcall(function() return inst[prop] end)
+    if not ok then return false end
+    if old == new_val then return false end
+    local ok2 = safe_set(inst, prop, new_val)
+    if not ok2 then return false end
+    local s = STATE.snapshot[inst]
+    if not s then
+        s = { inst = inst, cls = cls, fields = {} }
+        STATE.snapshot[inst] = s
+        STATE.snapshot_count = STATE.snapshot_count + 1
+    end
+    for i = 1, #s.fields do
+        if s.fields[i].prop == prop then
+            STATE._apply_counts[cls] = (STATE._apply_counts[cls] or 0) + 1
+            return true
+        end
+    end
+    table.insert(s.fields, { prop = prop, old = old, src = src })
+    STATE._apply_counts[cls] = (STATE._apply_counts[cls] or 0) + 1
+    return true
+end
+
+-- =========================================================
+-- 07 SANITIZER
+-- =========================================================
+local function class_allowed(cls)
+    return CONFIG.class_toggles[cls] ~= false
+end
+
+local function apply_shadow_off(src)
+    record_prop(Lighting, "postfx", src, "GlobalShadows", false)
+end
+
+local function apply_postfx_off(src)
+    if not class_allowed("postfx") then return end
+    for _, fx in ipairs(STATE.buckets.postfx or {}) do
+        record_prop(fx, "postfx", src, "Enabled", false)
+    end
+end
+
+local function apply_fx_off(src)
+    if not class_allowed("fx") then return end
+    for _, fx in ipairs(STATE.buckets.fx or {}) do
+        if fx.ClassName == "ParticleEmitter" then
+            local rate = safe_get(fx, "Rate", 0)
+            if type(rate) == "number" and rate > CONFIG.fx_rate_threshold then
+                record_prop(fx, "fx", src, "Enabled", false)
+            end
+        else
+            record_prop(fx, "fx", src, "Enabled", false)
+        end
+    end
+end
+
+local function apply_light_cap(src)
+    if not class_allowed("light") then return end
+    local lights = STATE.buckets.light or {}
+    if #lights <= CONFIG.light_cap then return end
+    local cam = get_camera_pos()
+    local scored = {}
+    for _, L in ipairs(lights) do
+        local ok, pos = pcall(function()
+            local p = L.Parent
+            if p and p:IsA("BasePart") then return p.Position end
+            return cam
+        end)
+        local p = (ok and pos) or cam
+        scored[#scored + 1] = { L = L, d = (p - cam).Magnitude }
+    end
+    table.sort(scored, function(a, b) return a.d < b.d end)
+    for i = CONFIG.light_cap + 1, #scored do
+        record_prop(scored[i].L, "light", src, "Enabled", false)
+    end
+end
+
+local function apply_highlight_off(src)
+    if not class_allowed("highlight") then return end
+    for _, h in ipairs(STATE.buckets.highlight or {}) do
+        if h.ClassName == "Highlight" then
+            record_prop(h, "highlight", src, "Enabled", false)
+        else
+            record_prop(h, "highlight", src, "Visible", false)
+        end
+    end
+end
+
+local function apply_mesh_perf(src)
+    if not class_allowed("mesh") then return end
+    for _, m in ipairs(STATE.buckets.mesh or {}) do
+        if m.ClassName == "MeshPart" then
+            record_prop(m, "mesh", src, "RenderFidelity", Enum.RenderFidelity.Performance)
+        end
+    end
+end
+
+local function apply_image_dim(src, strength)
+    if not class_allowed("image") then return end
+    strength = clamp(strength or 0, 0, 100)
+    if strength <= 0 then strength = 30 end
+    local t = clamp((strength / 100) * 1.2, 0, 1)
+    local clear_at = strength >= 60
+    local heavy_at = strength >= 80
+
+    local i = 0
+    for _, im in ipairs(STATE.buckets.image or {}) do
+        i = i + 1
+        if i % 200 == 0 then task.wait() end
+        if not skip_for_character(im) then
+            local cls = im.ClassName
+            if cls == "Decal" or cls == "Texture" then
+                record_prop(im, "image", src, "Transparency", t)
+                if clear_at then
+                    record_prop(im, "image", src, "Texture", "")
+                end
+            elseif cls == "SurfaceAppearance" then
+                record_prop(im, "image", src, "ColorMap", "")
+                record_prop(im, "image", src, "NormalMap", "")
+                record_prop(im, "image", src, "RoughnessMap", "")
+                record_prop(im, "image", src, "MetalnessMap", "")
+            elseif cls == "ImageLabel" or cls == "ImageButton" then
+                record_prop(im, "image", src, "ImageTransparency", t)
+                if clear_at then
+                    record_prop(im, "image", src, "Image", "")
+                end
+            elseif cls == "Sky" then
+                record_prop(im, "image", src, "SkyboxBk", "")
+                record_prop(im, "image", src, "SkyboxDn", "")
+                record_prop(im, "image", src, "SkyboxFt", "")
+                record_prop(im, "image", src, "SkyboxLf", "")
+                record_prop(im, "image", src, "SkyboxRt", "")
+                record_prop(im, "image", src, "SkyboxUp", "")
+                record_prop(im, "image", src, "SunTextureId", "")
+                record_prop(im, "image", src, "MoonTextureId", "")
+                record_prop(im, "image", src, "StarCount", 0)
+            elseif cls == "Atmosphere" then
+                if heavy_at then
+                    record_prop(im, "image", src, "Density", 0)
+                end
+            elseif cls == "Clouds" then
+                record_prop(im, "image", src, "Enabled", false)
+            elseif cls == "MaterialVariant" then
+                record_prop(im, "image", src, "ColorMap", "")
+                if clear_at then
+                    record_prop(im, "image", src, "NormalMap", "")
+                    record_prop(im, "image", src, "RoughnessMap", "")
+                    record_prop(im, "image", src, "MetalnessMap", "")
+                end
+            end
+        end
+    end
+
+    if clear_at then
+        local j = 0
+        for _, m in ipairs(STATE.buckets.mesh or {}) do
+            j = j + 1
+            if j % 200 == 0 then task.wait() end
+            if not skip_for_character(m) then
+                if m.ClassName == "MeshPart" then
+                    record_prop(m, "image", src, "TextureID", "")
+                elseif m.ClassName == "SpecialMesh" then
+                    record_prop(m, "image", src, "TextureId", "")
+                end
+            end
+        end
+        local k = 0
+        for _, fx in ipairs(STATE.buckets.fx or {}) do
+            k = k + 1
+            if k % 200 == 0 then task.wait() end
+            if not skip_for_character(fx) then
+                record_prop(fx, "image", src, "Texture", "")
+            end
+        end
+    end
+end
+
+local function apply_npc_cull(src)
+    if not class_allowed("npc") then return end
+    if not CONFIG.npc_cull_enabled then return end
+    local cam = get_camera_pos()
+    local r = CONFIG.npc_cull_radius
+    local i = 0
+    for _, m in ipairs(STATE.buckets.npc or {}) do
+        i = i + 1
+        if i % 30 == 0 then task.wait() end
+        if not skip_for_character(m) then
+            local has_script = false
+            for _, d in ipairs(m:GetDescendants()) do
+                if d:IsA("Script") or d:IsA("LocalScript") then has_script = true; break end
+            end
+            if not has_script then
+                local ok, pos = pcall(function()
+                    local p = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
+                    if p then return p.Position end
+                    return nil
+                end)
+                if ok and pos then
+                    if (pos - cam).Magnitude > r then
+                        for _, d in ipairs(m:GetDescendants()) do
+                            if d:IsA("BasePart") then
+                                record_prop(d, "npc", src, "Transparency", 0.98)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function apply_sound_cull(src)
+    if not class_allowed("sound") then return end
+    local cam = get_camera_pos()
+    local r = CONFIG.sound_cull_radius
+    local i = 0
+    for _, snd in ipairs(STATE.buckets.sound or {}) do
+        i = i + 1
+        if i % 100 == 0 then task.wait() end
+        if not skip_for_character(snd) then
+            local ok, pos = pcall(function()
+                local p = snd.Parent
+                if p and p:IsA("BasePart") then return p.Position end
+                return nil
+            end)
+            if ok and pos then
+                if (pos - cam).Magnitude > r then
+                    local vol = safe_get(snd, "Volume", 1)
+                    if type(vol) == "number" and vol > 0 then
+                        record_prop(snd, "sound", src, "Volume", 0)
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function apply_part_soften(src)
+    if not class_allowed("part") then return end
+    local t0 = now_s()
+    local i = 0
+    for _, p in ipairs(STATE.buckets.part or {}) do
+        i = i + 1
+        if now_s() - t0 > 2 then break end
+        if i % 200 == 0 then task.wait() end
+        if not skip_for_character(p) then
+            local cs = safe_get(p, "CastShadow", true)
+            if cs then
+                record_prop(p, "part", src, "CastShadow", false)
+            end
+        end
+    end
+end
+
+-- =========================================================
+-- 08 RENDER CULL (frustum + distance, LTM-based)
+-- =========================================================
+local function render_restore()
+    for inst in pairs(STATE.render_culled) do
+        if inst.Parent then
+            pcall(function()
+                inst.LocalTransparencyModifier = STATE.render_saved[inst] or 0
+            end)
+        end
+    end
+    table.clear(STATE.render_culled)
+    table.clear(STATE.render_saved)
+    STATE.render_stats.parts = 0
+    STATE.render_stats.chars = 0
+    STATE.dirty.render = true
+end
+
+local function render_tick()
+    if not CONFIG.render_enabled then return end
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    local cf = cam.CFrame
+    local cam_pos = cf.Position
+    local cam_look = cf.LookVector
+    local dist = CONFIG.render_cull_distance
+    local dist2 = dist * dist
+    local chars_culled = 0
+    local parts_culled = 0
+
+    -- part culling (skip own character parts; other chars handled separately)
+    for _, part in ipairs(STATE.buckets.part or {}) do
+        if not skip_for_character(part) then
+            local ok, pos = pcall(function() return part.Position end)
+            if ok and pos then
+                local rx, ry, rz = pos.X - cam_pos.X, pos.Y - cam_pos.Y, pos.Z - cam_pos.Z
+                local d2 = rx*rx + ry*ry + rz*rz
+                local behind = (rx*cam_look.X + ry*cam_look.Y + rz*cam_look.Z) < -20
+                local should_cull = (d2 > dist2) or (CONFIG.render_frustum and behind)
+                local was = STATE.render_culled[part]
+                if should_cull and not was then
+                    STATE.render_saved[part] = part.LocalTransparencyModifier
+                    part.LocalTransparencyModifier = 1
+                    STATE.render_culled[part] = true
+                elseif not should_cull and was then
+                    part.LocalTransparencyModifier = STATE.render_saved[part] or 0
+                    STATE.render_culled[part] = nil
+                    STATE.render_saved[part] = nil
+                end
+                if STATE.render_culled[part] then parts_culled = parts_culled + 1 end
+            end
+        end
+    end
+
+    -- player character culling (other players only)
+    local cdist = CONFIG.render_character_distance
+    local cdist2 = cdist * cdist
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= lp then
+            local char = plr.Character
+            if char then
+                local hrp = char:FindFirstChild("HumanoidRootPart")
+                if hrp then
+                    local ok, pos = pcall(function() return hrp.Position end)
+                    if ok and pos then
+                        local rx, ry, rz = pos.X - cam_pos.X, pos.Y - cam_pos.Y, pos.Z - cam_pos.Z
+                        local d2 = rx*rx + ry*ry + rz*rz
+                        local should_cull = d2 > cdist2
+                        local was = STATE.render_culled[char]
+                        if should_cull and not was then
+                            STATE.render_culled[char] = true
+                            for _, d in ipairs(char:GetDescendants()) do
+                                if d:IsA("BasePart") then
+                                    STATE.render_saved[d] = d.LocalTransparencyModifier
+                                    d.LocalTransparencyModifier = 1
+                                    STATE.render_culled[d] = true
+                                end
+                            end
+                            chars_culled = chars_culled + 1
+                        elseif not should_cull and was then
+                            for _, d in ipairs(char:GetDescendants()) do
+                                if d:IsA("BasePart") then
+                                    d.LocalTransparencyModifier = STATE.render_saved[d] or 0
+                                    STATE.render_culled[d] = nil
+                                    STATE.render_saved[d] = nil
+                                end
+                            end
+                            STATE.render_culled[char] = nil
+                        end
+                        if STATE.render_culled[char] then chars_culled = chars_culled + 1 end
+                    end
+                end
+            end
+        end
+    end
+
+    STATE.render_stats.parts = parts_culled
+    STATE.render_stats.chars = chars_culled
+    STATE.dirty.render = true
+end
+
+-- =========================================================
+-- 09 RESTORE
+-- =========================================================
+local function restore_one(inst)
+    local s = STATE.snapshot[inst]
+    if not s then return false end
+    for i = #s.fields, 1, -1 do
+        local f = s.fields[i]
+        safe_set(inst, f.prop, f.old)
+    end
+    STATE.snapshot[inst] = nil
+    STATE.snapshot_count = max(0, STATE.snapshot_count - 1)
+    return true
+end
+
+local function restore_all()
+    local char = lp and lp.Character
+    if char then
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if hrp then STATE.pre_restore_pos = hrp.Position end
+    end
+    local list = {}
+    for inst in pairs(STATE.snapshot) do list[#list + 1] = inst end
+    local i = 0
+    for _, inst in ipairs(list) do
+        i = i + 1
+        restore_one(inst)
+        if i % 200 == 0 then task.wait() end
+    end
+    STATE.snapshot = {}
+    STATE.snapshot_count = 0
+    STATE.active_mode = "none"
+    STATE.potato_applied = false
+    STATE.emergency_active = false
+    render_restore()
+    if STATE.lighting_orig then
+        safe_set(Lighting, "Brightness", STATE.lighting_orig.brightness)
+        safe_set(Lighting, "Ambient", STATE.lighting_orig.ambient)
+        safe_set(Lighting, "OutdoorAmbient", STATE.lighting_orig.outdoor)
+        safe_set(Lighting, "ExposureCompensation", STATE.lighting_orig.exposure or 0)
+    end
+    CONFIG.brightness = 0
+    save_config()
+    set_status("restored all")
+    task.spawn(function()
+        task.wait(1)
+        if char then
+            local hrp = char:FindFirstChild("HumanoidRootPart")
+            if hrp and STATE.pre_restore_pos then
+                local delta = (hrp.Position - STATE.pre_restore_pos).Magnitude
+                if delta > 50 then
+                    set_status("WARN: player moved " .. floor(delta) .. " studs")
+                end
+            end
+        end
+    end)
+    STATE.dirty.stats = true
+    STATE.dirty.mode = true
+    STATE.dirty.class = true
+    STATE.dirty.sys = true
+    STATE.dirty.render = true
+end
+
+local function restore_class(cls)
+    local list = {}
+    for inst, s in pairs(STATE.snapshot) do
+        if s.cls == cls then list[#list + 1] = inst end
+    end
+    local i = 0
+    for _, inst in ipairs(list) do
+        i = i + 1
+        restore_one(inst)
+        if i % 200 == 0 then task.wait() end
+    end
+    set_status("restored: " .. cls)
+    STATE.dirty.stats = true
+    STATE.dirty.class = true
+end
+
+local function restore_mode(src)
+    local to_remove = {}
+    local i = 0
+    for inst, s in pairs(STATE.snapshot) do
+        i = i + 1
+        if i % 200 == 0 then task.wait() end
+        local kept = {}
+        for j = #s.fields, 1, -1 do
+            local f = s.fields[j]
+            if f.src == src then
+                safe_set(inst, f.prop, f.old)
+            else
+                table.insert(kept, 1, f)
+            end
+        end
+        s.fields = kept
+        if #kept == 0 then to_remove[#to_remove + 1] = inst end
+    end
+    for _, inst in ipairs(to_remove) do
+        STATE.snapshot[inst] = nil
+        STATE.snapshot_count = max(0, STATE.snapshot_count - 1)
+    end
+    set_status("restored src: " .. src)
+    STATE.dirty.stats = true
+    STATE.dirty.class = true
+end
+
+-- =========================================================
+-- 10 BRIGHTNESS
+-- =========================================================
+local function capture_lighting_orig()
+    if STATE.lighting_orig then return end
+    STATE.lighting_orig = {
+        brightness = safe_get(Lighting, "Brightness", 1),
+        ambient = safe_get(Lighting, "Ambient", Color3_new(0,0,0)),
+        outdoor = safe_get(Lighting, "OutdoorAmbient", Color3_new(0,0,0)),
+        globalshadows = safe_get(Lighting, "GlobalShadows", true),
+        exposure = safe_get(Lighting, "ExposureCompensation", 0),
+    }
+end
+
+local function apply_brightness()
+    capture_lighting_orig()
+    local orig = STATE.lighting_orig
+    if not orig then return end
+    local s = CONFIG.brightness
+    local delta = s / 100
+    local new_b = orig.brightness + delta * 2.5
+    safe_set(Lighting, "Brightness", max(0, new_b))
+    safe_set(Lighting, "ExposureCompensation", orig.exposure + delta * 3)
+    local function adjust(c)
+        if delta > 0 then return c:Lerp(Color3_new(1,1,1), delta * 0.7)
+        elseif delta < 0 then return c:Lerp(Color3_new(0,0,0), -delta * 0.9) end
+        return c
+    end
+    safe_set(Lighting, "Ambient", adjust(orig.ambient))
+    safe_set(Lighting, "OutdoorAmbient", adjust(orig.outdoor))
+end
+
+-- =========================================================
+-- 11 APPLY MODE / POTATO
+-- =========================================================
+local function build_report(mode)
+    local parts = {}
+    local total = 0
+    for _, cls in ipairs(CLASSES) do
+        local c = STATE._apply_counts[cls] or 0
+        if c > 0 then parts[#parts + 1] = cls .. "=" .. c; total = total + c end
+    end
+    return { mode = mode, counts = STATE._apply_counts, total = total, summary = table.concat(parts, " ") }
+end
+
+local function apply_mode(mode)
+    if STATE.busy then return end
+    STATE.busy = true
+    STATE._apply_counts = {}
+    set_status("applying " .. mode)
+    local ok, err = pcall(function()
+        scan_workspace()
+        capture_lighting_orig()
+        if mode == "passive" then
+            apply_shadow_off("passive")
+            apply_postfx_off("passive")
+        elseif mode == "balanced" then
+            apply_shadow_off("balanced")
+            apply_postfx_off("balanced")
+            apply_fx_off("balanced")
+            apply_light_cap("balanced")
+            apply_highlight_off("balanced")
+            apply_mesh_perf("balanced")
+            apply_sound_cull("balanced")
+        elseif mode == "aggressive" then
+            apply_shadow_off("aggressive")
+            apply_postfx_off("aggressive")
+            apply_fx_off("aggressive")
+            apply_light_cap("aggressive")
+            apply_highlight_off("aggressive")
+            apply_mesh_perf("aggressive")
+            apply_npc_cull("aggressive")
+            apply_sound_cull("aggressive")
+            if class_allowed("part") then apply_part_soften("aggressive") end
+        else
+            return
+        end
+        STATE.active_mode = mode
+    end)
+    local rep = build_report(mode)
+    STATE.last_apply_report = rep
+    if not ok then
+        set_status("apply err: " .. tostring(err):sub(1, 80))
+    elseif rep.total == 0 then
+        set_status("mode: " .. mode .. " — 0 changes")
+    else
+        set_status("mode: " .. mode .. " — " .. rep.total .. " changes [" .. rep.summary .. "]")
+    end
+    STATE.dirty.stats = true
+    STATE.dirty.mode = true
+    STATE.dirty.class = true
+    STATE.busy = false
+end
+
+local function apply_potato()
+    if STATE.busy then return end
+    STATE.busy = true
+    STATE._apply_counts = {}
+    local ok, err = pcall(function()
+        if not CONFIG.potato_enabled then
+            restore_mode("potato")
+            STATE.potato_applied = false
+            return
+        end
+        scan_workspace()
+        apply_image_dim("potato", CONFIG.potato_strength)
+        apply_mesh_perf("potato")
+        apply_shadow_off("potato")
+        STATE.potato_applied = true
+    end)
+    if not ok then
+        set_status("potato err: " .. tostring(err):sub(1, 80))
+    else
+        local rep = build_report("potato")
+        STATE.last_apply_report = rep
+        if CONFIG.potato_enabled then
+            set_status("potato " .. CONFIG.potato_strength .. "% — " .. rep.total .. " changes")
+        else
+            set_status("potato off")
+        end
+    end
+    STATE.dirty.stats = true
+    STATE.dirty.mode = true
+    STATE.dirty.class = true
+    STATE.dirty.sys = true
+    STATE.busy = false
+end
+
+-- =========================================================
+-- 12 STATS
+-- =========================================================
+local function refresh_stats()
+    local ok, ping = pcall(function()
+        local item = Stats.Network.ServerStatsItem["Data Ping"]
+        if item then
+            local s = item:GetValueString()
+            return tonumber(s:match("[%d%.]+")) or 0
+        end
+        return 0
+    end)
+    STATE.ping_ms = (ok and ping) or 0
+    local ok2, mem = pcall(function() return Stats:GetTotalMemoryUsageMb() end)
+    STATE.mem_mb = (ok2 and mem) or 0
+    STATE.dirty.stats = true
+end
+
+-- =========================================================
+-- 13 EMERGENCY
+-- =========================================================
+local emergency_low_ticks, emergency_high_ticks = 0, 0
+
+local function emergency_tick()
+    if not CONFIG.auto_emergency then
+        emergency_low_ticks = 0; emergency_high_ticks = 0
+        return
+    end
+    local fps = STATE.fps
+    if fps > 0 and fps < CONFIG.emergency_fps_threshold then
+        emergency_low_ticks = emergency_low_ticks + 1
+        emergency_high_ticks = 0
+    elseif fps > CONFIG.emergency_fps_threshold * 1.2 then
+        emergency_high_ticks = emergency_high_ticks + 1
+        emergency_low_ticks = 0
+    else
+        emergency_low_ticks = 0; emergency_high_ticks = 0
+    end
+    if emergency_low_ticks >= 3 and not STATE.emergency_active then
+        STATE.emergency_active = true
+        apply_mode("aggressive")
+        if not CONFIG.potato_enabled then
+            CONFIG.potato_enabled = true
+            apply_potato()
+        end
+        set_status("EMERGENCY")
+    elseif emergency_high_ticks >= 5 and STATE.emergency_active then
+        STATE.emergency_active = false
+        restore_mode("aggressive")
+        restore_mode("potato")
+        set_status("emergency ended")
+    end
+    STATE.dirty.stats = true
+end
+
+-- =========================================================
+-- 14 UI HELPERS
+-- =========================================================
+local function bind_tap(btn, cb)
+    local last_fire = 0
+    local function fire()
+        if now_s() - last_fire < 0.2 then return end
+        last_fire = now_s()
+        local ok, err = pcall(cb)
+        if not ok then set_status("err: " .. tostring(err):sub(1, 60)) end
+    end
+    btn.Activated:Connect(fire)
+    local down_pos, down_time, moved = nil, 0, false
+    btn.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+            down_pos = input.Position; down_time = now_s(); moved = false
+        end
+    end)
+    UIS.InputChanged:Connect(function(input)
+        if down_pos and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement) then
+            local d = input.Position - down_pos
+            if abs(d.X) > 18 or abs(d.Y) > 18 then moved = true end
+        end
+    end)
+    UIS.InputEnded:Connect(function(input)
+        if down_pos and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1) then
+            if not moved and (now_s() - down_time) < 1.5 then fire() end
+            down_pos = nil
+        end
+    end)
+end
+
+local function make_drag(frame, handle)
+    local dragging, start_pos, frame_pos, moved = false, nil, nil, false
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true; moved = false; start_pos = input.Position; frame_pos = frame.Position
+        end
+    end)
+    UIS.InputChanged:Connect(function(input)
+        if not dragging then return end
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            local d = input.Position - start_pos
+            if abs(d.X) > 8 or abs(d.Y) > 8 then moved = true end
+            if moved and frame_pos then
+                frame.Position = UDim2.new(frame_pos.X.Scale, frame_pos.X.Offset + d.X, frame_pos.Y.Scale, frame_pos.Y.Offset + d.Y)
+            end
+        end
+    end)
+    UIS.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            if dragging then
+                dragging = false
+                if moved then
+                    CONFIG.panel_pos = { x = frame.Position.X.Offset, y = frame.Position.Y.Offset }
+                    save_config()
+                end
+            end
+        end
+    end)
+end
+
+local function add_btn(parent, order, text, bg, cb, height)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, 0, 0, height or 34)
+    btn.BackgroundColor3 = bg
+    btn.Text = text
+    btn.TextColor3 = Color3_fromRGB(255, 255, 255)
+    btn.TextSize = 12
+    btn.Font = Enum.Font.GothamBold
+    btn.AutoButtonColor = false
+    btn.Active = true
+    btn.Selectable = false
+    btn.LayoutOrder = order
+    btn.ZIndex = 5
+    btn.Parent = parent
+    local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 8); c.Parent = btn
+    bind_tap(btn, cb)
+    return btn
+end
+
+local function add_label(parent, order, text, color, height, mono)
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, 0, 0, height or 20)
+    lbl.BackgroundColor3 = Color3_fromRGB(24, 26, 34)
+    lbl.BackgroundTransparency = 0.3
+    lbl.Text = text
+    lbl.TextColor3 = color or Color3_fromRGB(180, 210, 255)
+    lbl.TextSize = 11
+    lbl.Font = mono and Enum.Font.Code or Enum.Font.Gotham
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextWrapped = true
+    lbl.LayoutOrder = order
+    lbl.ZIndex = 5
+    lbl.Parent = parent
+    local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 6); c.Parent = lbl
+    local p = Instance.new("UIPadding"); p.PaddingLeft = UDim.new(0, 8); p.PaddingRight = UDim.new(0, 8); p.Parent = lbl
+    return lbl
+end
+
+local function add_slider(parent, order, label_text, min_v, max_v, init_v, is_int, cb)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 40)
+    row.BackgroundColor3 = Color3_fromRGB(28, 30, 38)
+    row.BackgroundTransparency = 0.25
+    row.BorderSizePixel = 0
+    row.LayoutOrder = order
+    row.Parent = parent
+    local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 8); c.Parent = row
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -80, 0, 16)
+    lbl.Position = UDim2.new(0, 10, 0, 2)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = label_text
+    lbl.TextColor3 = Color3_fromRGB(230, 235, 245)
+    lbl.TextSize = 11
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = row
+    local val_lbl = Instance.new("TextLabel")
+    val_lbl.Size = UDim2.new(0, 70, 0, 16)
+    val_lbl.Position = UDim2.new(1, -78, 0, 2)
+    val_lbl.BackgroundTransparency = 1
+    val_lbl.Text = is_int and tostring(floor(init_v)) or string.format("%.2f", init_v)
+    val_lbl.TextColor3 = Color3_fromRGB(160, 200, 255)
+    val_lbl.TextSize = 11
+    val_lbl.Font = Enum.Font.Code
+    val_lbl.TextXAlignment = Enum.TextXAlignment.Right
+    val_lbl.Parent = row
+    local bar = Instance.new("TextButton")
+    bar.Size = UDim2.new(1, -20, 0, 12)
+    bar.Position = UDim2.new(0, 10, 0, 22)
+    bar.BackgroundColor3 = Color3_fromRGB(55, 58, 72)
+    bar.BorderSizePixel = 0
+    bar.Text = ""
+    bar.AutoButtonColor = false
+    bar.Parent = row
+    local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(1, 0); bc.Parent = bar
+    local fill = Instance.new("Frame")
+    local init_alpha = (init_v - min_v) / (max_v - min_v)
+    fill.Size = UDim2.new(clamp(init_alpha, 0, 1), 0, 1, 0)
+    fill.BackgroundColor3 = Color3_fromRGB(90, 150, 240)
+    fill.BorderSizePixel = 0
+    fill.Parent = bar
+    local fc = Instance.new("UICorner"); fc.CornerRadius = UDim.new(1, 0); fc.Parent = fill
+    local dragging = false
+    local function update(x)
+        local ax, aw = bar.AbsolutePosition.X, bar.AbsoluteSize.X
+        if aw <= 0 then return end
+        local alpha = clamp((x - ax) / aw, 0, 1)
+        local v = min_v + (max_v - min_v) * alpha
+        if is_int then v = floor(v + 0.5) end
+        fill.Size = UDim2.new(alpha, 0, 1, 0)
+        if is_int then val_lbl.Text = tostring(v) else val_lbl.Text = string.format("%.2f", v) end
+        cb(v)
+    end
+    bar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true; update(input.Position.X)
+        end
+    end)
+    UIS.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            update(input.Position.X)
+        end
+    end)
+    UIS.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false; save_config()
+        end
+    end)
+    return row
+end
+
+local function add_toggle(parent, order, label_text, init_val, cb)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 34)
+    row.BackgroundColor3 = Color3_fromRGB(28, 30, 38)
+    row.BackgroundTransparency = 0.25
+    row.BorderSizePixel = 0
+    row.LayoutOrder = order
+    row.Parent = parent
+    local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 8); c.Parent = row
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -70, 1, 0)
+    lbl.Position = UDim2.new(0, 10, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = label_text
+    lbl.TextColor3 = Color3_fromRGB(230, 235, 245)
+    lbl.TextSize = 11
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = row
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, 44, 0, 22)
+    btn.Position = UDim2.new(1, -52, 0.5, -11)
+    btn.BackgroundColor3 = init_val and Color3_fromRGB(70, 190, 110) or Color3_fromRGB(75, 78, 90)
+    btn.BorderSizePixel = 0
+    btn.Text = ""
+    btn.AutoButtonColor = false
+    btn.Active = true
+    btn.Parent = row
+    local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(1, 0); bc.Parent = btn
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.new(0, 18, 0, 18)
+    knob.Position = init_val and UDim2.new(1, -20, 0.5, -9) or UDim2.new(0, 2, 0.5, -9)
+    knob.BackgroundColor3 = Color3_fromRGB(245, 245, 250)
+    knob.BorderSizePixel = 0
+    knob.Parent = btn
+    local kc = Instance.new("UICorner"); kc.CornerRadius = UDim.new(1, 0); kc.Parent = knob
+    local state = init_val
+    bind_tap(btn, function()
+        state = not state
+        btn.BackgroundColor3 = state and Color3_fromRGB(70, 190, 110) or Color3_fromRGB(75, 78, 90)
+        knob.Position = state and UDim2.new(1, -20, 0.5, -9) or UDim2.new(0, 2, 0.5, -9)
+        cb(state); save_config()
+    end)
+    return row
+end
+
+-- =========================================================
+-- 15 UI BUILD (6 tabs: STATS MODE TUNE CLASS CULL SYS)
+-- =========================================================
+local build_tab_content
+
+local function rebuild_tab(tab_id)
+    local sf = STATE.ui.tab_contents[tab_id]
+    if not sf then return end
+    for _, ch in ipairs(sf:GetChildren()) do
+        if ch:IsA("GuiObject") then ch:Destroy() end
+    end
+    STATE.ui.tab_built[tab_id] = false
+    build_tab_content(tab_id)
+end
+
+local function build_ui()
+    local pg = lp:WaitForChild("PlayerGui")
+    local old = pg:FindFirstChild("AlPanelUI")
+    if old then old:Destroy() end
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "AlPanelUI"
+    gui.IgnoreGuiInset = true
+    gui.ResetOnSpawn = false
+    gui.DisplayOrder = 998
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = pg
+    STATE.ui.gui = gui
+
+    local toggle = Instance.new("TextButton")
+    toggle.Size = UDim2.new(0, 48, 0, 48)
+    toggle.Position = UDim2.new(0, 16, 0, 200)
+    toggle.BackgroundColor3 = Color3_fromRGB(20, 22, 30)
+    toggle.BackgroundTransparency = 0.05
+    toggle.Text = "⚡"
+    toggle.TextColor3 = Color3_fromRGB(240, 220, 80)
+    toggle.TextSize = 24
+    toggle.Font = Enum.Font.GothamBold
+    toggle.Active = true
+    toggle.AutoButtonColor = false
+    toggle.ZIndex = 20
+    toggle.Parent = gui
+    local tc = Instance.new("UICorner"); tc.CornerRadius = UDim.new(0, 14); tc.Parent = toggle
+    local ts = Instance.new("UIStroke"); ts.Color = Color3_fromRGB(240, 220, 80); ts.Thickness = 1.5; ts.Transparency = 0.3; ts.Parent = toggle
+    STATE.ui.toggle = toggle
+
+    local panel = Instance.new("Frame")
+    panel.Size = UDim2.new(0, 340, 0, 300)
+    panel.Position = UDim2.new(0, CONFIG.panel_pos.x, 0, CONFIG.panel_pos.y)
+    panel.BackgroundColor3 = Color3_fromRGB(16, 18, 24)
+    panel.BackgroundTransparency = 0.04
+    panel.BorderSizePixel = 0
+    panel.Active = true
+    panel.ZIndex = 10
+    panel.Visible = CONFIG.panel_visible
+    panel.Parent = gui
+    local pc = Instance.new("UICorner"); pc.CornerRadius = UDim.new(0, 14); pc.Parent = panel
+    local ps = Instance.new("UIStroke"); ps.Color = Color3_fromRGB(80, 90, 110); ps.Thickness = 1; ps.Transparency = 0.3; ps.Parent = panel
+    STATE.ui.panel = panel
+
+    local header = Instance.new("Frame")
+    header.Size = UDim2.new(1, 0, 0, 30)
+    header.BackgroundColor3 = Color3_fromRGB(26, 28, 38)
+    header.BackgroundTransparency = 0.1
+    header.BorderSizePixel = 0
+    header.Active = true
+    header.ZIndex = 12
+    header.Parent = panel
+    local hc = Instance.new("UICorner"); hc.CornerRadius = UDim.new(0, 14); hc.Parent = header
+    local title = Instance.new("TextLabel")
+    title.Size = UDim2.new(1, -60, 1, 0)
+    title.Position = UDim2.new(0, 10, 0, 0)
+    title.BackgroundTransparency = 1
+    title.Text = "⚡ ANTILAG v1.4"
+    title.TextColor3 = Color3_fromRGB(240, 245, 250)
+    title.TextSize = 12
+    title.Font = Enum.Font.GothamBold
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.ZIndex = 13
+    title.Parent = header
+    local close_btn = Instance.new("TextButton")
+    close_btn.Size = UDim2.new(0, 24, 0, 22)
+    close_btn.Position = UDim2.new(1, -30, 0.5, -11)
+    close_btn.BackgroundColor3 = Color3_fromRGB(55, 58, 78)
+    close_btn.Text = "−"
+    close_btn.TextColor3 = Color3_fromRGB(255, 255, 255)
+    close_btn.TextSize = 14
+    close_btn.Font = Enum.Font.GothamBold
+    close_btn.Active = true
+    close_btn.ZIndex = 14
+    close_btn.Parent = header
+    local cbc = Instance.new("UICorner"); cbc.CornerRadius = UDim.new(0, 6); cbc.Parent = close_btn
+    bind_tap(close_btn, function() panel.Visible = false end)
+
+    local tab_bar = Instance.new("Frame")
+    tab_bar.Size = UDim2.new(1, -16, 0, 26)
+    tab_bar.Position = UDim2.new(0, 8, 0, 32)
+    tab_bar.BackgroundColor3 = Color3_fromRGB(22, 24, 32)
+    tab_bar.BackgroundTransparency = 0.15
+    tab_bar.BorderSizePixel = 0
+    tab_bar.ZIndex = 12
+    tab_bar.Parent = panel
+    local tbc = Instance.new("UICorner"); tbc.CornerRadius = UDim.new(0, 8); tbc.Parent = tab_bar
+
+    local TABS = {
+        { id="stats",  label="STATS" },
+        { id="mode",   label="MODE"  },
+        { id="tune",   label="TUNE"  },
+        { id="class",  label="CLASS" },
+        { id="render", label="CULL"  },
+        { id="sys",    label="SYS"   },
+    }
+    STATE.ui.tab_buttons = {}
+    STATE.ui.tab_contents = {}
+    STATE.ui.tab_built = {}
+    local tab_width = (340 - 16 - 16) / 6
+    for i, t in ipairs(TABS) do
+        local tb = Instance.new("TextButton")
+        tb.Size = UDim2.new(0, tab_width - 2, 1, -4)
+        tb.Position = UDim2.new(0, 2 + (i - 1) * tab_width, 0, 2)
+        tb.BackgroundColor3 = Color3_fromRGB(40, 44, 58)
+        tb.Text = t.label
+        tb.TextColor3 = Color3_fromRGB(230, 235, 250)
+        tb.TextSize = 9
+        tb.Font = Enum.Font.GothamBold
+        tb.AutoButtonColor = false
+        tb.Active = true
+        tb.ZIndex = 13
+        tb.Parent = tab_bar
+        local tbc2 = Instance.new("UICorner"); tbc2.CornerRadius = UDim.new(0, 6); tbc2.Parent = tb
+        STATE.ui.tab_buttons[t.id] = tb
+    end
+
+    local content_area = Instance.new("Frame")
+    content_area.Size = UDim2.new(1, -16, 1, -66)
+    content_area.Position = UDim2.new(0, 8, 0, 62)
+    content_area.BackgroundTransparency = 1
+    content_area.BorderSizePixel = 0
+    content_area.ZIndex = 11
+    content_area.Parent = panel
+    STATE.ui.content_area = content_area
+
+    for _, t in ipairs(TABS) do
+        local sf = Instance.new("ScrollingFrame")
+        sf.Name = "Tab_" .. t.id
+        sf.Size = UDim2.new(1, 0, 1, 0)
+        sf.BackgroundTransparency = 1
+        sf.BorderSizePixel = 0
+        sf.CanvasSize = UDim2.new(0, 0, 0, 0)
+        sf.AutomaticCanvasSize = Enum.AutomaticSize.Y
+        sf.ScrollBarThickness = 4
+        sf.ScrollBarImageColor3 = Color3_fromRGB(100, 110, 130)
+        sf.ScrollingEnabled = true
+        sf.Active = true
+        sf.ZIndex = 12
+        sf.Visible = false
+        sf.Parent = content_area
+        local l = Instance.new("UIListLayout"); l.Padding = UDim.new(0, 3); l.SortOrder = Enum.SortOrder.LayoutOrder; l.Parent = sf
+        local p = Instance.new("UIPadding"); p.PaddingTop = UDim.new(0, 3); p.PaddingBottom = UDim.new(0, 4); p.Parent = sf
+        STATE.ui.tab_contents[t.id] = sf
+    end
+    STATE.ui.tab_contents["stats"].Visible = true
+    STATE.ui.active_tab = "stats"
+    STATE.ui.tab_buttons["stats"].BackgroundColor3 = Color3_fromRGB(90, 130, 220)
+
+    build_tab_content = function(tab_id)
+        if STATE.ui.tab_built[tab_id] then return end
+        STATE.ui.tab_built[tab_id] = true
+        local sf = STATE.ui.tab_contents[tab_id]
+
+        if tab_id == "stats" then
+            STATE.ui.stats_label = add_label(sf, 1, "—", Color3_fromRGB(180, 210, 255), 155, true)
+            STATE.ui.stats_status = add_label(sf, 2, "status: idle", Color3_fromRGB(255, 220, 100), 22, true)
+            STATE.ui.stats_report = add_label(sf, 3, "last: —", Color3_fromRGB(140, 220, 140), 22, true)
+            add_btn(sf, 4, "Scan Now", Color3_fromRGB(80, 130, 220), function()
+                scan_workspace(); refresh_stats()
+            end, 30)
+
+        elseif tab_id == "mode" then
+            STATE.ui.mode_indicator = add_label(sf, 1, "MODE: —", Color3_fromRGB(255, 220, 100), 22, true)
+            add_btn(sf, 10, "PASSIVE  (ringan)", Color3_fromRGB(60, 100, 180), function()
+                CONFIG.mode = "passive"; save_config(); apply_mode("passive")
+            end, 32)
+            add_btn(sf, 11, "BALANCED (sedang)", Color3_fromRGB(70, 130, 210), function()
+                CONFIG.mode = "balanced"; save_config(); apply_mode("balanced")
+            end, 32)
+            add_btn(sf, 12, "AGGRESSIVE (keras)", Color3_fromRGB(200, 80, 80), function()
+                CONFIG.mode = "aggressive"; save_config(); apply_mode("aggressive")
+            end, 32)
+            add_label(sf, 20, "— POTATO MODE —", Color3_fromRGB(140, 200, 255), 20, true)
+            add_toggle(sf, 21, "Potato ON", CONFIG.potato_enabled, function(v)
+                CONFIG.potato_enabled = v
+                if v and CONFIG.potato_strength < 10 then CONFIG.potato_strength = 50 end
+                save_config(); apply_potato()
+            end)
+            add_slider(sf, 22, "Potato Strength %", 0, 100, CONFIG.potato_strength, true, function(v)
+                CONFIG.potato_strength = v
+                if CONFIG.potato_enabled then STATE._potato_pending = true end
+            end)
+            add_label(sf, 30, "— BRIGHTNESS —", Color3_fromRGB(140, 200, 255), 20, true)
+            add_slider(sf, 31, "Brightness (-100..+100)", -100, 100, CONFIG.brightness, true, function(v)
+                CONFIG.brightness = v
+                STATE._brightness_pending = true
+            end)
+            add_btn(sf, 40, "RESTORE ALL", Color3_fromRGB(140, 100, 100), function()
+                restore_all()
+                rebuild_tab("mode")
+            end, 32)
+
+        elseif tab_id == "tune" then
+            add_slider(sf, 1, "NPC cull radius", 20, 500, CONFIG.npc_cull_radius, true, function(v) CONFIG.npc_cull_radius = v end)
+            add_toggle(sf, 2, "NPC cull enabled", CONFIG.npc_cull_enabled, function(v)
+                CONFIG.npc_cull_enabled = v; save_config()
+            end)
+            add_slider(sf, 3, "Light cap", 1, 30, CONFIG.light_cap, true, function(v) CONFIG.light_cap = v end)
+            add_slider(sf, 4, "FX rate threshold", 5, 200, CONFIG.fx_rate_threshold, true, function(v) CONFIG.fx_rate_threshold = v end)
+            add_slider(sf, 5, "Sound cull radius", 20, 500, CONFIG.sound_cull_radius, true, function(v) CONFIG.sound_cull_radius = v end)
+            add_toggle(sf, 6, "Auto emergency", CONFIG.auto_emergency, function(v)
+                CONFIG.auto_emergency = v; save_config()
+            end)
+            add_slider(sf, 7, "Emergency FPS threshold", 5, 40, CONFIG.emergency_fps_threshold, true, function(v) CONFIG.emergency_fps_threshold = v end)
+
+        elseif tab_id == "class" then
+            add_label(sf, 1, "Aktif/nonaktif per kelas:", Color3_fromRGB(180, 210, 255), 20, true)
+            STATE.ui.class_labels = {}
+            for i, cls in ipairs(CLASSES) do
+                local row = Instance.new("Frame")
+                row.Size = UDim2.new(1, 0, 0, 32)
+                row.BackgroundColor3 = Color3_fromRGB(28, 30, 38)
+                row.BackgroundTransparency = 0.25
+                row.BorderSizePixel = 0
+                row.LayoutOrder = 10 + i
+                row.Parent = sf
+                local rc = Instance.new("UICorner"); rc.CornerRadius = UDim.new(0, 8); rc.Parent = row
+                local lbl = Instance.new("TextLabel")
+                lbl.Size = UDim2.new(1, -120, 1, 0)
+                lbl.Position = UDim2.new(0, 10, 0, 0)
+                lbl.BackgroundTransparency = 1
+                lbl.Text = CLASS_LABEL[cls] or cls
+                lbl.TextColor3 = Color3_fromRGB(230, 235, 245)
+                lbl.TextSize = 10
+                lbl.Font = Enum.Font.GothamBold
+                lbl.TextXAlignment = Enum.TextXAlignment.Left
+                lbl.Parent = row
+                local count_lbl = Instance.new("TextLabel")
+                count_lbl.Size = UDim2.new(0, 50, 1, 0)
+                count_lbl.Position = UDim2.new(1, -110, 0, 0)
+                count_lbl.BackgroundTransparency = 1
+                count_lbl.Text = "0"
+                count_lbl.TextColor3 = Color3_fromRGB(160, 200, 255)
+                count_lbl.TextSize = 10
+                count_lbl.Font = Enum.Font.Code
+                count_lbl.TextXAlignment = Enum.TextXAlignment.Right
+                count_lbl.Parent = row
+                local btn = Instance.new("TextButton")
+                btn.Size = UDim2.new(0, 44, 0, 20)
+                btn.Position = UDim2.new(1, -52, 0.5, -10)
+                btn.BackgroundColor3 = CONFIG.class_toggles[cls] and Color3_fromRGB(70, 190, 110) or Color3_fromRGB(75, 78, 90)
+                btn.BorderSizePixel = 0
+                btn.Text = ""
+                btn.AutoButtonColor = false
+                btn.Active = true
+                btn.Parent = row
+                local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(1, 0); bc.Parent = btn
+                local knob = Instance.new("Frame")
+                knob.Size = UDim2.new(0, 16, 0, 16)
+                knob.Position = CONFIG.class_toggles[cls] and UDim2.new(1, -18, 0.5, -8) or UDim2.new(0, 2, 0.5, -8)
+                knob.BackgroundColor3 = Color3_fromRGB(245, 245, 250)
+                knob.BorderSizePixel = 0
+                knob.Parent = btn
+                local kc = Instance.new("UICorner"); kc.CornerRadius = UDim.new(1, 0); kc.Parent = knob
+                bind_tap(btn, function()
+                    CONFIG.class_toggles[cls] = not CONFIG.class_toggles[cls]
+                    btn.BackgroundColor3 = CONFIG.class_toggles[cls] and Color3_fromRGB(70, 190, 110) or Color3_fromRGB(75, 78, 90)
+                    knob.Position = CONFIG.class_toggles[cls] and UDim2.new(1, -18, 0.5, -8) or UDim2.new(0, 2, 0.5, -8)
+                    save_config()
+                end)
+                STATE.ui.class_labels[cls] = count_lbl
+            end
+
+        elseif tab_id == "render" then
+            add_label(sf, 1, "Render Culling (dynamic, LTM)", Color3_fromRGB(180, 210, 255), 20, true)
+            add_toggle(sf, 2, "Render Culling ON", CONFIG.render_enabled, function(v)
+                CONFIG.render_enabled = v
+                if not v then render_restore() end
+                save_config()
+                STATE.dirty.render = true
+            end)
+            add_slider(sf, 3, "Cull distance (studs)", 100, 500, CONFIG.render_cull_distance, true, function(v)
+                CONFIG.render_cull_distance = v
+            end)
+            add_slider(sf, 4, "Player distance (studs)", 50, 500, CONFIG.render_character_distance, true, function(v)
+                CONFIG.render_character_distance = v
+            end)
+            add_toggle(sf, 5, "Frustum culling (behind cam)", CONFIG.render_frustum, function(v)
+                CONFIG.render_frustum = v; save_config()
+            end)
+            STATE.ui.render_stats_label = add_label(sf, 6, "culled: — parts, — chars", Color3_fromRGB(140, 220, 140), 22, true)
+            add_btn(sf, 7, "Restore Render", Color3_fromRGB(140, 100, 100), function()
+                render_restore()
+            end, 30)
+
+        elseif tab_id == "sys" then
+            STATE.ui.sys_label = add_label(sf, 1, "—", Color3_fromRGB(180, 210, 255), 145, true)
+            add_btn(sf, 2, "Reset Config (delete save)", Color3_fromRGB(200, 140, 60), function()
+                if type(delfile) == "function" then
+                    pcall(delfile, SAVE_FILE)
+                elseif type(writefile) == "function" then
+                    pcall(writefile, SAVE_FILE, "{}")
+                end
+                set_status("config reset — reload script")
+            end, 30)
+            add_btn(sf, 3, "Unload (restore + close)", Color3_fromRGB(140, 100, 100), function()
+                _G.al_unload()
+            end, 34)
+        end
+    end
+
+    for _, t in ipairs(TABS) do
+        bind_tap(STATE.ui.tab_buttons[t.id], function()
+            for id, tb in pairs(STATE.ui.tab_buttons) do
+                tb.BackgroundColor3 = id == t.id and Color3_fromRGB(90, 130, 220) or Color3_fromRGB(40, 44, 58)
+            end
+            for id, c in pairs(STATE.ui.tab_contents) do c.Visible = (id == t.id) end
+            STATE.ui.active_tab = t.id
+            build_tab_content(t.id)
+            STATE.dirty[t.id] = true
+        end)
+    end
+
+    build_tab_content("stats")
+
+    make_drag(panel, header)
+    make_drag(toggle, toggle)
+    bind_tap(toggle, function()
+        panel.Visible = not panel.Visible
+        CONFIG.panel_visible = panel.Visible
+        save_config()
+    end)
+end
+
+-- =========================================================
+-- 16 UI UPDATE
+-- =========================================================
+local function update_ui_stats()
+    if not STATE.ui.stats_label then return end
+    STATE.ui.stats_label.Text = table.concat({
+        string.format("FPS: %d", STATE.fps),
+        string.format("Ping: %.0fms", STATE.ping_ms),
+        string.format("Mem: %.0f MB", STATE.mem_mb),
+        string.format("Parts: %d", STATE.parts_count),
+        string.format("Mode: %s", tostring(STATE.active_mode)),
+        string.format("Potato: %s (%d%%)", tostring(CONFIG.potato_enabled), CONFIG.potato_strength),
+        string.format("Brightness: %+d", CONFIG.brightness),
+        string.format("Snapshot: %d", STATE.snapshot_count),
+        string.format("Render: %s", CONFIG.render_enabled and "ON" or "OFF"),
+        string.format("Emergency: %s", STATE.emergency_active and "YES" or "-"),
+    }, "\n")
+    if STATE.ui.stats_status then STATE.ui.stats_status.Text = "status: " .. STATE.status_text end
+    if STATE.ui.stats_report then
+        local r = STATE.last_apply_report
+        if r then STATE.ui.stats_report.Text = "last: " .. tostring(r.mode) .. " — " .. r.total .. " changes"
+        else STATE.ui.stats_report.Text = "last: —" end
+    end
+end
+
+local function update_ui_mode()
+    if STATE.ui.mode_indicator then
+        STATE.ui.mode_indicator.Text = "MODE: " .. tostring(STATE.active_mode) .. "  |  " .. STATE.status_text
+    end
+end
+
+local function update_ui_class()
+    if not STATE.ui.class_labels then return end
+    for _, cls in ipairs(CLASSES) do
+        local lbl = STATE.ui.class_labels[cls]
+        if lbl then lbl.Text = tostring(STATE.counts[cls] or 0) end
+    end
+end
+
+local function update_ui_render()
+    if STATE.ui.render_stats_label then
+        STATE.ui.render_stats_label.Text = string.format("culled: %d parts, %d chars",
+            STATE.render_stats.parts or 0, STATE.render_stats.chars or 0)
+    end
+end
+
+local function update_ui_sys()
+    if STATE.ui.sys_label then
+        STATE.ui.sys_label.Text = table.concat({
+            "scan time: " .. string.format("%.1fms", STATE.scan_time_ms),
+            "snapshot entries: " .. STATE.snapshot_count,
+            "active mode: " .. tostring(STATE.active_mode),
+            "potato: " .. tostring(CONFIG.potato_enabled),
+            "render: " .. tostring(CONFIG.render_enabled),
+            "emergency: " .. tostring(STATE.emergency_active),
+            "status: " .. STATE.status_text,
+        }, "\n")
+    end
+end
+
+local function flush_ui()
+    local active = STATE.ui.active_tab
+    if not active or not STATE.ui.tab_built[active] then return end
+    if active == "stats" and STATE.dirty.stats then
+        pcall(update_ui_stats); STATE.dirty.stats = false
+    elseif active == "mode" and STATE.dirty.mode then
+        pcall(update_ui_mode); STATE.dirty.mode = false
+    elseif active == "class" and STATE.dirty.class then
+        pcall(update_ui_class); STATE.dirty.class = false
+    elseif active == "render" and STATE.dirty.render then
+        pcall(update_ui_render); STATE.dirty.render = false
+    elseif active == "sys" and STATE.dirty.sys then
+        pcall(update_ui_sys); STATE.dirty.sys = false
+    end
+end
+
+-- =========================================================
+-- 17 MAIN LOOP + AUTO-RESCAN HOOK
+-- =========================================================
+task.spawn(function()
+    local ok, err = pcall(build_ui)
+    if not ok then print("[AL] UI err:", err) end
+end)
+
+pcall(function()
+    capture_lighting_orig()
+    scan_workspace()
+    refresh_stats()
+end)
+
+-- auto-rescan via DescendantAdded/Removing (debounced di heartbeat)
+STATE.desc_conn = Workspace.DescendantAdded:Connect(function(inst)
+    STATE.desc_dirty = true
+    STATE.desc_last_event = os.clock()
+end)
+
+local scan_acc, stats_acc, ui_acc = 0, 0, 0
+local fps_frames, fps_acc = 0, 0
+
+STATE.pixel_conn = RunService.RenderStepped:Connect(function(dt)
+    fps_frames = fps_frames + 1
+    fps_acc = fps_acc + dt
+    if fps_acc >= 1 then
+        STATE.fps = floor(fps_frames / fps_acc)
+        fps_frames = 0; fps_acc = 0
+        STATE.dirty.stats = true
+    end
+end)
+
+STATE.heartbeat_conn = RunService.Heartbeat:Connect(function(dt)
+    -- auto-rescan (DescendantAdded debounce 0.5s + min 1s between scans)
+    if STATE.desc_dirty and (os.clock() - STATE.desc_last_event) > 0.5 then
+        if (os.clock() - STATE.last_auto_scan) > 1 and not STATE.busy then
+            STATE.desc_dirty = false
+            STATE.last_auto_scan = os.clock()
+            pcall(scan_workspace)
+        end
+    end
+
+    -- periodic full scan fallback (60s)
+    scan_acc = scan_acc + dt
+    if scan_acc >= 60 then
+        scan_acc = 0
+        if not STATE.busy then pcall(scan_workspace) end
+    end
+
+    -- render cull tick (1s)
+    STATE.render_tick_acc = STATE.render_tick_acc + dt
+    if STATE.render_tick_acc >= 1 then
+        STATE.render_tick_acc = 0
+        if CONFIG.render_enabled then pcall(render_tick) end
+    end
+
+    stats_acc = stats_acc + dt
+    if stats_acc >= 1 then
+        stats_acc = 0
+        pcall(refresh_stats)
+        pcall(emergency_tick)
+    end
+    ui_acc = ui_acc + dt
+    if ui_acc >= 0.25 then
+        ui_acc = 0
+        flush_ui()
+    end
+    if STATE._brightness_pending then
+        STATE._brightness_pending = false
+        pcall(apply_brightness)
+    end
+    if STATE._potato_pending and CONFIG.potato_enabled then
+        STATE._potato_pending = false
+        pcall(apply_potato)
+    end
+end)
+
+-- =========================================================
+-- 18 API + UNLOAD
+-- =========================================================
+local function unload()
+    if STATE.pixel_conn then STATE.pixel_conn:Disconnect(); STATE.pixel_conn = nil end
+    if STATE.heartbeat_conn then STATE.heartbeat_conn:Disconnect(); STATE.heartbeat_conn = nil end
+    if STATE.desc_conn then STATE.desc_conn:Disconnect(); STATE.desc_conn = nil end
+    render_restore()
+    if STATE.lighting_orig then
+        safe_set(Lighting, "Brightness", STATE.lighting_orig.brightness)
+        safe_set(Lighting, "Ambient", STATE.lighting_orig.ambient)
+        safe_set(Lighting, "OutdoorAmbient", STATE.lighting_orig.outdoor)
+        safe_set(Lighting, "GlobalShadows", STATE.lighting_orig.globalshadows)
+        safe_set(Lighting, "ExposureCompensation", STATE.lighting_orig.exposure or 0)
+    end
+    restore_all()
+    if STATE.ui.gui then pcall(function() STATE.ui.gui:Destroy() end) end
+    _G.al_loaded = nil
+end
+
+_G.al_scan = function() scan_workspace(); print("[AL] scanned. counts:", STATE.counts.fx, STATE.counts.light, STATE.counts.npc, STATE.counts.image, STATE.counts.mesh, STATE.counts.sound) end
+_G.al_apply = function(mode) apply_mode(mode); print("[AL] applied:", mode, "total:", (STATE.last_apply_report and STATE.last_apply_report.total) or 0) end
+_G.al_restore = function() restore_all(); print("[AL] restored all") end
+_G.al_restore_class = restore_class
+_G.al_restore_mode = restore_mode
+_G.al_potato = function(enabled, strength)
+    if enabled ~= nil then CONFIG.potato_enabled = enabled end
+    if strength ~= nil then CONFIG.potato_strength = clamp(strength, 0, 100) end
+    save_config(); apply_potato()
+    print("[AL] potato:", CONFIG.potato_enabled, CONFIG.potato_strength)
+end
+_G.al_brightness = function(v)
+    CONFIG.brightness = clamp(v or 0, -100, 100)
+    save_config(); apply_brightness()
+    print("[AL] brightness:", CONFIG.brightness)
+end
+_G.al_render = function(enabled, dist, char_dist)
+    if enabled ~= nil then CONFIG.render_enabled = enabled end
+    if dist ~= nil then CONFIG.render_cull_distance = dist end
+    if char_dist ~= nil then CONFIG.render_character_distance = char_dist end
+    if not CONFIG.render_enabled then render_restore() end
+    save_config()
+    print("[AL] render:", CONFIG.render_enabled, "dist:", CONFIG.render_cull_distance, "char:", CONFIG.render_character_distance)
+end
+_G.al_render_stats = function()
+    print("[AL RENDER] parts culled:", STATE.render_stats.parts or 0, "chars culled:", STATE.render_stats.chars or 0)
+end
+_G.al_report = function()
+    local r = STATE.last_apply_report
+    if not r then print("[AL] no apply yet"); return end
+    print("[AL REPORT] mode:", r.mode, "total:", r.total)
+    for _, cls in ipairs(CLASSES) do
+        local c = r.counts[cls] or 0
+        if c > 0 then print("  " .. cls .. ": " .. c) end
+    end
+end
+_G.al_stats = function()
+    print("[AL STATS]")
+    print("  fps:", STATE.fps, "ping:", STATE.ping_ms, "mem:", STATE.mem_mb)
+    print("  parts:", STATE.parts_count, "snapshot:", STATE.snapshot_count)
+    print("  mode:", STATE.active_mode, "potato:", CONFIG.potato_enabled, CONFIG.potato_strength)
+    print("  brightness:", CONFIG.brightness, "emergency:", STATE.emergency_active)
+    print("  render:", CONFIG.render_enabled, "culled:", STATE.render_stats.parts, STATE.render_stats.chars)
+    print("  counts: fx="..STATE.counts.fx.." light="..STATE.counts.light..
+          " highlight="..STATE.counts.highlight.." image="..STATE.counts.image..
+          " npc="..STATE.counts.npc.." mesh="..STATE.counts.mesh.." postfx="..STATE.counts.postfx..
+          " sound="..STATE.counts.sound)
+end
+_G.al_diag = function()
+    _G.al_stats()
+    print("  status:", STATE.status_text)
+end
+_G.al_reset_config = function()
+    if type(delfile) == "function" then pcall(delfile, SAVE_FILE)
+    elseif type(writefile) == "function" then pcall(writefile, SAVE_FILE, "{}") end
+    print("[AL] config file deleted/cleared — reload script for defaults")
+end
+_G.al_unload = unload
+_G.al_help = function()
+    print("[AL HELP]")
+    print("  _G.al_scan()")
+    print("  _G.al_apply('passive'|'balanced'|'aggressive')")
+    print("  _G.al_restore()")
+    print("  _G.al_restore_class(cls)")
+    print("  _G.al_restore_mode('passive'|'balanced'|'aggressive'|'potato')")
+    print("  _G.al_potato(enabled, strength)")
+    print("  _G.al_brightness(-100..+100)")
+    print("  _G.al_render(enabled, cull_dist, char_dist)")
+    print("  _G.al_render_stats()")
+    print("  _G.al_report() _G.al_stats() _G.al_diag()")
+    print("  _G.al_reset_config()")
+    print("  _G.al_unload()")
+end
+
+return { unload = unload, config = CONFIG, state = STATE }
