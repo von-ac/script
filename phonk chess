@@ -1,4 +1,4 @@
--- von_chess_v16.lua (v16.1 arrow fix)
+-- von_chess_v16.lua (v16.2 arrow fix — own ScreenGui, absolute screen coords)
 -- auto-unloads prior v16 if loaded. v15 untouched.
 
 if _G.v16_unload then pcall(_G.v16_unload) end
@@ -1387,66 +1387,61 @@ local function update_turn_flags()
 end
 
 -- =========================================================
--- 13 RENDER (ScreenGui overlay + pool, no layout interference)
+-- 13 RENDER (own ScreenGui, absolute screen coords, pool)
 -- =========================================================
-local function get_board_screen(board)
-    local cur = board
-    while cur and cur ~= game do
-        if cur:IsA("ScreenGui") then return cur end
-        cur = cur.Parent
-    end
-    return nil
-end
-
-local function sync_layer_rect(layer, board)
-    if not layer or not board then return end
-    local bap = board.AbsolutePosition
-    local bas = board.AbsoluteSize
-    layer.Position = UDim2.fromOffset(bap.X, bap.Y)
-    layer.Size = UDim2.fromOffset(bas.X, bas.Y)
-end
-
-local function ensure_arrow_layer()
-    local board = get_board()
-    if not board then return nil end
-    local screen = get_board_screen(board)
-    if not screen then return nil end
-
-    local old_in_board = board:FindFirstChild("Von16ArrowLayer")
-    if old_in_board then old_in_board:Destroy() end
-
-    local layer = STATE.arrow_layer
-    if layer and layer.Parent == screen then
-        sync_layer_rect(layer, board)
-        return layer
-    end
-
-    local existing = screen:FindFirstChild("Von16ArrowLayer")
-    if existing then existing:Destroy() end
-
-    layer = Instance.new("Frame")
-    layer.Name = "Von16ArrowLayer"
-    layer.BackgroundTransparency = 1
-    layer.BorderSizePixel = 0
-    layer.ClipsDescendants = false
-    layer.Active = false
-    layer.Selectable = false
-    layer.ZIndex = 50000
-    layer.Parent = screen
-    STATE.arrow_layer = layer
-    STATE.arrow_pool = {}
-    STATE.arrow_pool_used = 0
-    sync_layer_rect(layer, board)
-    return layer
-end
-
 local POOL_SIZE = 48
 
+local function ensure_arrow_screen()
+    local pg = lp:FindFirstChild("PlayerGui")
+    if not pg then return nil end
+
+    -- destroy sisa layer v16.0/v16.1 kalau masih nyangkut di board / screen game
+    local board = get_board()
+    if board then
+        local old_in_board = board:FindFirstChild("Von16ArrowLayer")
+        if old_in_board then old_in_board:Destroy() end
+        local cur = board
+        while cur and cur ~= game do
+            if cur:IsA("ScreenGui") then
+                local old = cur:FindFirstChild("Von16ArrowLayer")
+                if old then old:Destroy() end
+                break
+            end
+            cur = cur.Parent
+        end
+    end
+
+    local existing = pg:FindFirstChild("Von16Arrow")
+    if existing and STATE.arrow_layer == existing then
+        return existing
+    end
+    if existing then existing:Destroy() end
+    if STATE.arrow_layer and STATE.arrow_layer.Parent then
+        pcall(function() STATE.arrow_layer:Destroy() end)
+    end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "Von16Arrow"
+    gui.IgnoreGuiInset = true
+    gui.ResetOnSpawn = false
+    gui.DisplayOrder = 2147483647
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = pg
+
+    STATE.arrow_layer = gui
+    STATE.arrow_pool = {}
+    STATE.arrow_pool_used = 0
+    return gui
+end
+
 local function ensure_arrow_pool()
-    local layer = ensure_arrow_layer()
-    if not layer then return end
-    if #STATE.arrow_pool >= POOL_SIZE then return end
-    for i = #STATE.arrow_pool + 1, POOL_SIZE do
+    local screen = ensure_arrow_screen()
+    if not screen then return nil end
+    if #STATE.arrow_pool >= POOL_SIZE and STATE.arrow_pool[1] and STATE.arrow_pool[1].Parent == screen then
+        return screen
+    end
+    STATE.arrow_pool = {}
+    for i = 1, POOL_SIZE do
         local f = Instance.new("Frame")
         f.Name = "Arrow_" .. i
         f.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
@@ -1455,9 +1450,11 @@ local function ensure_arrow_pool()
         f.Visible = false
         f.ZIndex = 5000
         f.Active = false
-        f.Parent = layer
+        f.Selectable = false
+        f.Parent = screen
         STATE.arrow_pool[i] = f
     end
+    return screen
 end
 
 local function reset_pool()
@@ -1477,7 +1474,7 @@ local function draw_line_pooled(ax, ay, bx, by, thick, color, z, transp)
     local angle = deg(atan2(dy, dx))
     local mx, my = (ax + bx) * 0.5, (ay + by) * 0.5
     f.AnchorPoint = Vector2.new(0.5, 0.5)
-    f.Position = UDim2.fromOffset(mx, my)
+    f.Position = UDim2.fromOffset(mx, my)  -- absolute screen pixel; ScreenGui IgnoreGuiInset=true
     f.Size = UDim2.fromOffset(len, thick)
     f.BackgroundColor3 = color
     f.BackgroundTransparency = transp or 0
@@ -1486,13 +1483,12 @@ local function draw_line_pooled(ax, ay, bx, by, thick, color, z, transp)
     f.Visible = true
 end
 
-local function sq_center_in_board(sq_name, board)
+local function sq_center_abs(sq_name, board)
     local sq = board:FindFirstChild(sq_name)
     if not sq or not sq:IsA("GuiObject") then return nil, nil end
     local ap = sq.AbsolutePosition
     local as = sq.AbsoluteSize
-    local bap = board.AbsolutePosition
-    return (ap.X + as.X * 0.5) - bap.X, (ap.Y + as.Y * 0.5) - bap.Y
+    return ap.X + as.X * 0.5, ap.Y + as.Y * 0.5
 end
 
 local function color_for_rank(rank, my_eval_white_pov, is_capture, my_side)
@@ -1515,8 +1511,7 @@ local function draw_arrow_at(fx, fy, tx, ty, color, thick, rank)
     if len < 2 then return end
     local ux, uy = dx / len, dy / len
     local head_len = thick * 3.2
-    local end_x = tx - ux * head_len * 0.85
-    local end_y = ty - uy * head_len * 0.85
+    local end_x, end_y = tx, ty  -- tip di center kotak tujuan
     local glow = Color3.new(color.R * 0.7, color.G * 0.6, color.B * 0.4)
     local z = 5000 + (10 - rank) * 3
 
@@ -1561,7 +1556,7 @@ local function show_arrows(results, record_history)
     local sig = 0
     for i, r in ipairs(results) do
         if r and r.from_idx and r.to_idx then
-            sig = (sig * 31 + r.from_idx * 7 + r.to_idx * 13 + i * 17) % 2147483647
+            sig = (sig * 31 + r.from_idx * 7 + r.to_idx * 13 + i * 17 + floor((r.score or 0) / 10)) % 2147483647
         end
     end
     if sig == 0 then return end
@@ -1574,10 +1569,8 @@ local function show_arrows(results, record_history)
     end
     STATE.last_arrow_sig = sig
 
-    local layer = ensure_arrow_layer()
-    if not layer then return end
-    sync_layer_rect(layer, board)
-    ensure_arrow_pool()
+    local screen = ensure_arrow_pool()
+    if not screen then return end
     reset_pool()
 
     local my_side = STATE.my_side
@@ -1586,8 +1579,8 @@ local function show_arrows(results, record_history)
             local from_sq = IDX_TO_SQ[r.from_idx]
             local to_sq = IDX_TO_SQ[r.to_idx]
             if from_sq and to_sq then
-                local fx, fy = sq_center_in_board(from_sq, board)
-                local tx, ty = sq_center_in_board(to_sq, board)
+                local fx, fy = sq_center_abs(from_sq, board)
+                local tx, ty = sq_center_abs(to_sq, board)
                 if fx and tx then
                     local is_cap = (STATE.board_array[r.to_idx] or 0) ~= 0
                     local col = color_for_rank(i, r.score or 0, is_cap, my_side)
